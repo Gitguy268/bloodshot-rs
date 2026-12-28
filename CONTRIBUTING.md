@@ -27,6 +27,7 @@ By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Report se
 | `src/comp.rs` | Puts the clips of one frame together |
 | `src/audio.rs` | Synth, mix, reverb, loudness and the limiter |
 | `src/mesh.rs`, `src/trace.rs`, `src/three.rs` | Geometry, path tracer and the `scene3d` source |
+| `src/sim.rs`, `src/cloth.rs`, `src/fluid.rs` | Rigid bodies and breaking, cloth, smoke and water |
 | `src/trace.metal`, `src/gpu.rs` | The same path tracer for Apple GPUs, and the calls to Metal |
 | `src/check.rs`, `src/render.rs`, `src/main.rs` | Checks, frame threads and ffmpeg, commands |
 

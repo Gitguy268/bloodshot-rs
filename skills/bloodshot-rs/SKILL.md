@@ -1,6 +1,6 @@
 ---
 name: bloodshot-rs
-description: Make short films, title cards, motion graphics, captions, product shots and simple 3D scenes as MP4, MOV, GIF or PNG by writing one JSON file and rendering it with the bloodshot-rs command. Use when the user asks for a video, animation, intro, lower third, animated chart or text, sound-synced motion, or a rendered 3D object.
+description: Make short films, title cards, motion graphics, captions, product shots and simple 3D scenes as MP4, MOV, GIF or PNG by writing one JSON file and rendering it with the bloodshot-rs command. Use when the user asks for a video, animation, intro, lower third, animated chart or text, sound-synced motion, a rendered 3D object, or things that fall, break, burn, flow or blow in the wind.
 ---
 
 # bloodshot-rs
@@ -33,4 +33,5 @@ Try a value without editing: `--set media.title.size=120`, or `--set 'clips.titl
 - Large areas of one flat colour look cheap. Use a dark gradient, a little `film_grain` on an `adjustment` clip and one accent colour.
 - Sound: a `synth` source has `tick`, `kick`, `bell`, `whoosh`, `riser`, `pad` and more. Put the note on the same marker or beat as the picture. Set `master.lufs` to -14 for the web.
 - 3D: read `schema scene3d`, `camera`, `light`, `material`, `object`, `mesh`. Work with `--draft` and raise `spp` last. A 720p frame with 64 samples takes about 1 second on an M4, which uses the GPU, and about 13 seconds on its CPU. The answer says which one ran in `3d`; other computers always use the CPU. Without `sky_visible` the background is transparent, so put a clip below it.
+- Simulation: `schema physics` makes objects fall, collide and break, `cloth` makes them drape, blow or inflate, `smoke` and `liquid` belong to the scene. Use real sizes in meters. Find the timing with `--draft` stills; cells and pieces cost the most time.
 - `model film.json -o out.glb` saves the 3D objects for other programs.

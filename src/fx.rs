@@ -267,7 +267,7 @@ fn ellipse_sdf(mut x: f32, mut y: f32, mut a: f32, mut b: f32, reach: f32) -> f3
     (x - a * (1.0 - t * t) / (1.0 + t * t)).hypot(y - 2.0 * b * t / (1.0 + t * t)).copysign(near)
 }
 
-fn pcg(v: u32) -> u32 {
+pub fn pcg(v: u32) -> u32 {
     let v = v.wrapping_mul(747796405).wrapping_add(2891336453);
     let u = (v ^ (v >> ((v >> 28) + 4))).wrapping_mul(277803737);
     (u >> 22) ^ u

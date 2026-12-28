@@ -403,9 +403,11 @@ matte bool =false
 type tag
 size vec2 16..7680 ? ; default the clip rect
 camera any ; see topic camera
+smoke any ? ; smoke and fire in a box, see topic smoke
+liquid any ? ; water in a tank, see topic liquid
 lights any ? ; list, see topic light
 materials any ? ; {id: material}, see topic material
-objects any ; list, see topic object
+objects any ? ; list, see topic object
 sky color ? ; uniform light from everywhere
 sky_top color ? ; with sky: gradient from horizon (sky) to zenith
 sky_gain 0..1000 =1 k
@@ -417,6 +419,9 @@ bounces int 1..32 =6
 clamp 0..1000 =20 ; limit for fireflies, 0 turns it off
 denoise 0..6 =3 ; filter passes, 0 turns it off
 seed int 0..4294967295 =1
+gravity vec3 -1000..1000 =0,-9.81,0 ; for objects with physics or cloth
+wind vec3 -200..200 =0,0,0 k ; m/s, moves cloth
+gust 0..1 =0.4 ; how uneven the wind is
 
 ## camera
 eye vec3 -100000..100000 k
@@ -460,6 +465,77 @@ pos vec3 -100000..100000 =0,0,0 k
 rot vec3 -360000..360000 =0,0,0 k ; degrees, x then y then z
 scale any =1 ; number, [x,y,z] or keys
 visible bool =true
+physics any ? ; lets it fall, collide or break, see topic physics
+cloth any ? ; makes it hang, drape and blow, see topic cloth
+
+## physics
+- Only objects with physics touch each other. Meshes must be closed, except a plane, which is a thick floor. The scale can't have keys.
+- The run starts at source frame 0 and is the same on every render. Use real sizes: a 10 m cup falls like a building.
+type dynamic|fixed =dynamic ; fixed follows its pos and rot keys and pushes the others
+start time =0 ; dynamic: follows its keys until then, and keeps that speed
+velocity vec3 -1000..1000 =0,0,0 ; m/s, added when it starts
+spin vec3 -36000..36000 =0,0,0 ; degrees a second, added when it starts
+density 1..100000 =1000 ; kg/m3: wood 600, glass 2500, steel 7800
+friction 0..2 =0.5
+bounce 0..1 =0.1
+drag 0..100 =0.05 ; share of its speed lost a second
+break any ? ; makes it breakable, see topic break
+
+## break
+- Shards are solid cells. A hit frees the pieces around it, a harder hit frees more; the rest stays whole until the next hit.
+pieces int 2..1000 =40
+strength 0..10000 =2 ; speed in m/s of a hit that breaks it
+at time ? ; breaks completely at this time
+burst 0..1000 =0 ; m/s away from the center when it breaks at that time
+focus vec3 -100000..100000 ? ; smaller pieces near this point, in the object's own frame before scaling
+anchor bottom|top|edges|all|none =bottom ; type fixed: which pieces hold on to the world
+inside str ? ; material of the broken faces
+seed int 0..4294967295 =1
+
+## cloth
+- A plane becomes a sheet; a closed mesh becomes a bag, with pressure a balloon. It drapes over objects with physics, which don't feel it, and ignores other cloths. It has no motion blur.
+- A plane lies flat; rot [90,0,0] makes it hang with its -z side up.
+fabric cotton|denim|jersey|silk|rubber =cotton
+cells int 4..200 =40 ; on the longest side; more gives finer folds and takes longer
+pins any ? ; list of sides or corners in the object's own frame, such as "-z" or "-x-z", or points [x,y,z]. They follow the object's pos and rot keys
+release time ? ; the pins let go
+pressure 0..100000 =0 ; pascal, for closed meshes; 100 is a soft balloon
+
+## smoke
+- One box of moving air. Smoke that leaves it is gone, so make it larger than the plume. It flows around objects with physics and follows the scene's wind.
+- Give it a light from the side or behind. Try 40 cells first; time grows with cells to the power four.
+pos vec3 -100000..100000 =0,1,0 ; center of the box
+size vec3 0.01..10000 =2,2,2
+cells int 8..256 =64 ; on the longest side
+sources any ; list, see topic source
+color color =#E6E6E6 ; white for steam, #303030 for soot
+density 0..10000 =12 k ; how thick it looks: the share of light lost in 1/density meters
+fire 0..100000 =0 k ; light of the hot parts; 60 for flames, with density about 4 and cool 2
+rise -100..100 =10 ; m/s2, how fast heat pulls it up; negative for fog that sinks
+fade 0..100 =0.2 ; share that vanishes a second
+cool 0..100 =0.6 ; share of the heat lost a second
+swirl 0..20 =1 ; extra curls
+seed int 0..4294967295 =1
+
+## liquid
+- Water in a closed tank with invisible walls. They hold floating objects too, but nothing else sees them. Free objects with physics float or sink by their density. A bowl or glass needs walls at least two cells thick.
+- For water use a material with transmission 1, roughness 0, ior 1.33. It has no motion blur.
+pos vec3 -100000..100000 =0,0.5,0 ; center of the tank
+size vec3 0.01..10000 =2,1,1
+cells int 8..256 =64 ; on the longest side
+fill any ? ; list of boxes of water at the start: [x,y,z,width,height,depth], x,y,z is the center
+sources any ? ; list, see topic source
+material str ?
+seed int 0..4294967295 =1
+
+## source
+- A ball that gives off smoke or liquid.
+pos vec3 -100000..100000 =0,0.2,0 k
+radius 0.0001..10000 =0.2 k
+velocity vec3 -1000..1000 =0,0,0 k ; m/s
+amount 0..1 =1 k ; smoke: how much; liquid: 0 is off
+from time =0
+to time ? ; stops here
 
 ## mesh
 - All are centered on the origin except lathe, sweep, extrude and file. Files use the object's material, not their own.

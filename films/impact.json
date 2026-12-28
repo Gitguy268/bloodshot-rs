@@ -1,0 +1,35 @@
+{
+  "version": 1, "rate": 24, "size": [1280, 720], "shutter_deg": 180,
+  "media": {
+    "yard": {
+      "type": "scene3d", "spp": 96, "sky": "#5A6C80", "sky_top": "#1E2A3C", "sky_gain": 0.7, "sky_visible": true, "exposure": 0.2, "wind": [1.6, 0, 0.4],
+      "camera": {"eye": [{"at": 0, "value": [-2.6, 1.1, 5.2]}, {"at": 71, "value": [-1.7, 1.1, 5.2]}], "target": [0.35, 0.72, 0], "fov": 34},
+      "lights": [
+        {"type": "area", "pos": [-4, 5, 3.5], "target": [0, 0.6, 0], "size": [2.4, 2.4], "color": "#FFE2C0", "power": 34},
+        {"type": "area", "pos": [3.5, 2.6, -3.5], "target": [0, 0.6, 0], "size": [1, 2.5], "color": "#9CC4FF", "power": 30}
+      ],
+      "materials": {
+        "ground": {"color": "#4A4A4C", "color2": "#3A3A3D", "pattern": "noise", "pattern_scale": 0.6, "roughness": 0.75},
+        "glaze": {"color": "#1F6F78", "roughness": 0.35, "clearcoat": 0.6},
+        "clay": {"color": "#C8663C", "roughness": 0.85},
+        "steel": {"color": "#C8CCD0", "metallic": 1, "roughness": 0.16},
+        "banner": {"color": "#D9A62E", "roughness": 0.8},
+        "pole": {"color": "#2A2A2C", "metallic": 1, "roughness": 0.4}
+      },
+      "objects": [
+        {"material": "ground", "mesh": {"type": "plane", "size": [40, 1, 40]}, "physics": {"type": "fixed", "friction": 0.8}},
+        {"material": "glaze", "pos": [0, 0.7, 0], "mesh": {"type": "box", "size": [1.8, 1.4, 0.14]},
+          "physics": {"type": "fixed", "density": 2200, "break": {"pieces": 220, "strength": 1.6, "focus": [0.1, 0.1, 0], "inside": "clay", "seed": 4}}},
+        {"material": "steel", "pos": [-0.35, 0.95, 3.6], "mesh": {"type": "sphere", "radius": 0.17},
+          "physics": {"start": 4, "velocity": [1.15, 1.1, -9.5], "density": 7800}},
+        {"material": "pole", "pos": [1.45, 1.1, -0.5], "mesh": {"type": "cylinder", "radius": 0.025, "height": 2.2, "segments": 32}},
+        {"material": "banner", "pos": [2.0, 1.75, -0.5], "rot": [90, 0, 0], "mesh": {"type": "plane", "size": [1.05, 1, 0.7]}, "cloth": {"fabric": "silk", "cells": 36, "pins": ["-x"]}}
+      ],
+      "smoke": {
+        "pos": [0.3, 0.95, -0.6], "size": [3, 1.9, 2.8], "cells": 72, "color": "#C9B8A6", "density": 9, "rise": 1.2, "fade": 0.5, "swirl": 1.5,
+        "sources": [{"pos": [0.1, 0.8, -0.05], "radius": 0.34, "velocity": [0.2, 0.3, -2.2], "amount": 0.7, "from": 13, "to": 17}]
+      }
+    }
+  },
+  "clips": [{"id": "shot", "src": "yard", "duration": 72}]
+}

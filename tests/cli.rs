@@ -83,7 +83,8 @@ fn the_gpu_draws_what_the_cpu_draws() {
     let turn = |a: Value, b: Value| json!([{"at": 0, "value": a}, {"at": 4, "value": b}]);
     let ball = |m: &str, x: f64, z: f64| json!({"material": m, "pos": [x, 0, z], "mesh": {"type": "sphere", "segments": 32}});
     d.put("f.json", json!({"version": 1, "rate": 30, "size": [320, 180], "shutter_deg": 360, "media": {"s": {
-        "type": "scene3d", "spp": 200, "denoise": 0, "sky": "#304060", "sky_top": "#90A0C0", "sky_gain": 0.4, "sky_visible": true,
+        "type": "scene3d", "spp": 200, "denoise": 0, "wind": [3, 0, 0],
+        "smoke": {"pos": [0, 1.2, -1], "size": [4, 2, 1], "cells": 24, "density": 5, "fire": 6, "color": "#C0A0FF", "sources": [{"pos": [0, 0.6, -1], "radius": 0.4}, {"pos": [1.5, 1.2, -1], "radius": 0.3}]}, "sky": "#304060", "sky_top": "#90A0C0", "sky_gain": 0.4, "sky_visible": true,
         "camera": {"eye": [0.4, 2.2, 5], "aperture": 0.03, "roll": 3},
         "lights": [{"type": "area", "pos": [-3, 4, 2], "power": 12, "visible": true}, {"type": "sphere", "pos": [2.6, 2.2, -1], "size": [0.25, 1], "power": 40, "visible": true}, {"type": "sun", "pos": [2, 5, 4], "power": 0.8, "angle": 2}],
         "materials": {
@@ -95,6 +96,7 @@ fn the_gpu_draws_what_the_cpu_draws() {
         "objects": [
             {"pos": [0, -0.5, 0], "mesh": {"type": "plane", "size": [12, 1, 12]}},
             {"material": "checker", "pos": turn(json!([-2.5, 0, 0]), json!([-1.7, 0.4, 0])), "rot": turn(json!([0, 0, 0]), json!([90, 60, 0])), "scale": [-0.7, 0.8, 0.9], "mesh": {"type": "box"}},
+            {"material": "gold", "pos": [0, 1.4, 0.4], "rot": [60, 0, 0], "mesh": {"type": "plane", "size": [1, 1, 0.6]}, "cloth": {"cells": 12, "pins": ["-z"]}},
             ball("noise", -1.0, 0.0), ball("stripes", 0.2, 0.0), ball("photo", 1.4, 0.0), ball("glass", -1.6, 1.3), ball("frosted", -0.4, 1.3), ball("gold", 0.8, 1.3), ball("lamp", 2.0, 1.3)
         ]}}, "clips": [{"id": "a", "src": "s", "duration": 5}]}).to_string());
     let one = d.good(&["still", "f.json", "--at", "2", "-o", "gpu.png"]);

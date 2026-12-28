@@ -131,7 +131,7 @@ impl Gpu {
         Ok(t)
     }
 
-    pub fn model(&self, geos: &[Geo], mats: &[Material]) -> Result<Model, String> {
+    pub fn model(&self, geos: &[&Geo], mats: &[Material]) -> Result<Model, String> {
         let _pool = Pool::new();
         let (mut meshes, mut first, mut all) = (vec![], vec![], Vec::<f32>::new());
         for g in geos {
@@ -213,7 +213,7 @@ impl Gpu {
             mats.extend(i);
         }
         let out = self.empty(size[0] * size[1] * size_of::<Dot>())?;
-        let bufs = [self.buffer(&moments)?, self.buffer(&lights)?, self.buffer(&mats)?, self.buffer(&inst)?];
+        let bufs = [self.buffer(&moments)?, self.buffer(&lights)?, self.buffer(&mats)?, self.buffer(&inst)?, self.buffer(w.fog.as_ref().map_or(&[][..], |f| &f.v))?];
         // Short command buffers keep the screen smooth; the sums do not depend on how they are cut.
         static TURN: Mutex<()> = Mutex::new(());
         const PATHS: usize = 4 << 20;
@@ -225,12 +225,16 @@ impl Gpu {
                 let s = [size[0], size[1], row, first, count.min(spp - first), w.moments.len(), w.moments[0].lights.len(), w.bounces, w.seed as usize, usize::from(w.sky_visible), usize::from(w.glass)].map(|v| v as u32);
                 let mut s = s.to_vec();
                 s.push(w.clamp.to_bits());
+                match &w.fog {
+                    Some(f) => { f3(&mut s, f.lo); s.push(f.s.to_bits()); s.extend(f.n.map(|n| n as u32)); s.extend([f.most, f.thick, f.fire].map(f32::to_bits)); f3(&mut s, f.color) }
+                    None => s.extend([0; 13]),
+                }
                 let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
                 self.run(|c| {
                     let e = msg![Id; c, "computeCommandEncoder"];
                     msg![(); e, "setComputePipelineState:"; self.pipe.0 => Id];
                     msg![(); e, "setBytes:length:atIndex:"; s.as_ptr() => *const u32, s.len() * 4 => usize, 0 => usize];
-                    for (i, b) in [(1, &out), (4, &bufs[0]), (5, &bufs[1]), (6, &bufs[2]), (7, &bufs[3]), (8, &model.tris), (9, &self.lut), (10, &model.images)] {
+                    for (i, b) in [(1, &out), (4, &bufs[0]), (5, &bufs[1]), (6, &bufs[2]), (7, &bufs[3]), (8, &model.tris), (9, &self.lut), (10, &model.images), (11, &bufs[4])] {
                         msg![(); e, "setBuffer:offset:atIndex:"; b.0 => Id, 0 => usize, i => usize];
                     }
                     for i in 0..2 { msg![(); e, "setAccelerationStructure:atBufferIndex:"; trees[i.min(trees.len() - 1)].0 => Id, 2 + i => usize] }

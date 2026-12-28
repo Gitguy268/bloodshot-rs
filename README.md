@@ -12,9 +12,11 @@ A small film studio for AI agents: one JSON file in, checked stills and a finish
 
 <img src="docs/films.jpg" width="800" alt="Frames from the three example films: a path-traced celadon cup, a title card that says SMALL TOOLS, and a sliding pin that lights a lamp">
 
+<img src="docs/physics.jpg" width="800" alt="Two simulated scenes: a tiled wall broken by a steel ball under a yellow flag, and water that sweeps through a tank with a floating red ball">
+
 </div>
 
-bloodshot-rs is my Rust rewrite of parts of [Bloodshot](https://github.com/anomalyco/bloodshot) by Anomaly, for coding agents such as Claude Code and Codex. It does 2D motion graphics, sound and path-traced 3D in one binary of 1.3 MB. A film is data, so nothing is compiled for each film. It is not affiliated with Anomaly.
+bloodshot-rs is my Rust rewrite of parts of [Bloodshot](https://github.com/anomalyco/bloodshot) by Anomaly, for coding agents such as Claude Code and Codex. It does 2D motion graphics, sound, path-traced 3D and simulations in one binary of 1.6 MB. A film is data, so nothing is compiled for each film. It is not affiliated with Anomaly.
 
 ## Install
 
@@ -60,7 +62,7 @@ Except for `schema`, every command prints one line of JSON. Add `--set media.tit
 }
 ```
 
-The format is Bloodshot's project JSON, version 1, with two source types added: `synth` and `scene3d`. A field that isn't supported is an error, so a typo never passes silently. [films](films) has the three films from the picture.
+The format is Bloodshot's project JSON, version 1, with two source types added: `synth` and `scene3d`. A field that isn't supported is an error, so a typo never passes silently. [films](films) has the example films.
 
 <details>
 <summary>What it can do</summary>
@@ -72,13 +74,14 @@ The format is Bloodshot's project JSON, version 1, with two source types added: 
 | Picture | Masks, mattes, 9 blend modes, 18 effects such as glow, grain, grading, LUTs and keying, all in linear light |
 | Sound | 14 kinds of notes, fades, pan, ducking, reverb, loudness by BS.1770-4, true-peak limit |
 | 3D | Lathe, sweep, extrude, text, booleans, OBJ, GLB and STL files; metal, glass, clearcoat, area lights, depth of field, noise filter, AgX |
+| Simulation | Falling, stacking and breaking objects, cloth with five fabrics, balloons, smoke, fire, water with floating objects |
 
 </details>
 
 <details>
 <summary>What it leaves out</summary>
 
-Bloodshot has a preview window, a live GPU renderer, physics, tracking, characters, hair, weather and bridges to Godot and Blender. None of that is here. 3D uses the GPU on Apple silicon only. Linux and Windows trace on the CPU, so long shots are slow there. Text has kerning but no shaping, so Arabic, Hindi and similar scripts come out wrong, and `check` says so.
+Bloodshot has a preview window, a live GPU renderer, tracking, characters, hair, weather and bridges to Godot and Blender. None of that is here. 3D uses the GPU on Apple silicon only. Linux and Windows trace on the CPU, so long shots are slow there. Text has kerning but no shaping, so Arabic, Hindi and similar scripts come out wrong, and `check` says so.
 
 </details>
 
@@ -88,14 +91,15 @@ Measured on an Apple M4 with 10 cores and FFmpeg 8.0.
 
 | What | Result |
 | --- | --- |
-| Program size, macOS | 1.3 MB |
+| Program size, macOS | 1.6 MB |
 | `copper-relay.json`, 2.5 s at 1080p60 with motion blur, to MP4 | 2.5 s |
 | `title.json`, 5 s at 1080p30 with motion blur and grain, to MP4 | 6.3 s |
 | `celadon.json`, one 720p frame with 64 samples, GPU | 1.3 s |
 | The same frame with `--cpu` | 13 s |
 | `celadon.json`, all 48 frames to MP4, GPU | 46 s |
+| `impact.json`, 72 frames at 720p with 96 samples to MP4, GPU | 152 s, of which about 14 s for the simulation |
 | Peak memory for the 1080p films, FFmpeg included | about 0.9 GB |
-| Peak memory for the 3D film | 1.2 GB |
+| Peak memory for the 3D films | 1.3 GB |
 
 I haven't compared the speed with Bloodshot.
 
@@ -108,9 +112,14 @@ I haven't compared the speed with Bloodshot.
 | Loudness | Within 0.11 LU of FFmpeg's `ebur128` |
 | Light and energy | White objects vanish in white light, within 0.1% for six materials |
 | GPU against CPU | The same scene with nearly every material, light and pattern: 0.0003 of 255 brightness steps apart on average |
-| Bad files | Broken films, models, fonts, captions and pictures give an error. 36,000 random mutations caused no crash |
+| Bad files | Broken films, models, fonts, captions and pictures give an error. 36,000 random mutations of films and files caused no crash, nor did 1,400 of a film with every kind of simulation |
+| Falling and sliding | Free fall, bounce height and sliding distance match the formulas; a stack of ten boxes stands still for five seconds |
+| Cloth | A hanging sheet of 1 m stretches less than 2 cm, a draped one never enters the ball under it |
+| Smoke and water | Light through even smoke fades as it should, within 1%. Water keeps its volume within 5% after eight seconds, and a ball of half its density floats about half under |
 
 The film with scaled text scores 0.94. Bloodshot enlarges finished letters and cuts them off at the frame edge; bloodshot-rs draws them sharp at their final size.
+
+The simulations are made for pictures, not for engineering. Cloth doesn't push objects back, cloths pass through each other, and cloth and water have no motion blur.
 
 Not tested: the GPU on anything but an M4, Intel Macs, Linux on ARM, and films longer than a minute. The 3D examples were compared with Bloodshot's recipes by eye only.
 
