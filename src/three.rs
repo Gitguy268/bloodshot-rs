@@ -33,13 +33,13 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
     let camera = r.props("camera", &format!("{path}.camera"), p.any("camera").unwrap_or(&none));
     let list = |n: &str| p.any(n).and_then(Value::as_array).cloned().unwrap_or_default();
     let lights = list("lights").iter().enumerate().map(|(i, l)| r.props("light", &format!("{path}.lights[{i}]"), l)).collect::<Vec<_>>();
-    if lights.is_empty() && p.color("sky").is_none() { r.bad(path, "the scene is dark; add lights or sky") }
     let mut names: Vec<String> = vec![];
     let mut mats = vec![];
     for (k, v) in p.any("materials").and_then(Value::as_object).into_iter().flatten() {
         mats.push(material(r, &format!("{path}.materials.{k}"), v));
         names.push(k.clone());
     }
+    if lights.is_empty() && p.color("sky").is_none() && mats.iter().all(|m| m.glow == [0.0; 3]) { r.bad(path, "the scene is dark; add lights, sky or a material with emission") }
     let grey = mats.len();
     mats.push(material(r, "", &json!({})));
     let raw = list("objects");

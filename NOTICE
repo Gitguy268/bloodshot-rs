@@ -1,0 +1,24 @@
+bloodshot-rs
+Copyright (c) 2026 Lucas Van De Weerd
+
+This is an independent Rust rewrite of parts of Bloodshot 0.1.1
+(https://github.com/anomalyco/bloodshot), Copyright (c) 2026 Anomaly, MIT.
+It is not made, endorsed or supported by Anomaly. From Bloodshot come:
+
+  the project format, its field names, limits and defaults
+  several effect formulas, rewritten in Rust
+  the reference films and pictures in tests/pictures/
+  the recipes behind films/copper-relay.json and films/celadon.json
+
+The path tracer follows published work: AgX by Troy Sobotka, spherical caps for
+visible normals by Dupuy and Benyoub (2023), and Owen-scrambled Sobol points by
+Laine and Karras (2011) and Burley (2020).
+
+Fonts, SIL Open Font License 1.1 (see fonts/OFL.txt)
+
+  Anton              Copyright 2020 The Anton Project Authors   built in
+  IBM Plex Mono      Copyright 2017 IBM Corp.                   tests only
+  OpenMono           Copyright 2015-2026 Renzhi Li, 2025 Ahmed
+                     Hatem, 2026 Anomaly                        tests only
+
+The licences of the Rust crates in the binary are in THIRD-PARTY.txt.

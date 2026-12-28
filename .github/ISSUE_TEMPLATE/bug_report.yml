@@ -1,0 +1,19 @@
+name: Bug report
+description: Something in bloodshot-rs does not work.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: The command you ran, what happened, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: System
+      placeholder: "OS, bloodshot-rs version, ffmpeg version, and the film.json if you can share it"
+    validations:
+      required: true

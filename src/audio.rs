@@ -111,7 +111,7 @@ fn note(n: &Props, seed: u32, fps: f64) -> Vec<Frame> {
             "bell" => [(1.0, 1.0, 1.0), (2.0, 0.6, 0.8), (2.76, 0.45, 0.5), (5.4, 0.25, 0.25), (8.93, 0.12, 0.12)].iter().enumerate()
                 .map(|(k, (r, a, life))| a * (TAU * osc(k, (f * r / RATE).min(0.49))).sin() * (-5.0 * t / (dur * life)).exp()).sum::<f64>() * 0.45,
             "kick" => {
-                let sweep = f0.min(120.0).max(40.0) * 0.5 + 180.0 * (-t * 38.0).exp();
+                let sweep = f0.clamp(40.0, 120.0) * 0.5 + 180.0 * (-t * 38.0).exp();
                 (TAU * osc(0, sweep / RATE)).sin() * (-6.0 * u).exp() + 0.25 * rnd.next() * (-t * 900.0).exp()
             }
             "snare" => 1.4 * tone.run(rnd.next()) * (-7.0 * u).exp() + 0.4 * (TAU * osc(0, 190.0 / RATE)).sin() * (-t * 28.0).exp(),
@@ -325,9 +325,10 @@ fn limit(v: &mut [Frame], ceiling: f64) {
     let back = 1.0 - (-1.0 / (0.08 * RATE)).exp() as f32;
     let mut g = 1f32;
     for l in &mut low { g = if *l < g { *l } else { g + (*l - g) * back }; *l = g }
-    let mut sum = AHEAD as f64;
+    // The sound before the film counts as already turned down, so a hit on sample 0 is caught too.
+    let mut sum = AHEAD as f64 * low[0] as f64;
     for i in 0..v.len() {
-        sum += low[i] as f64 - if i >= AHEAD { low[i - AHEAD] as f64 } else { 1.0 };
+        sum += low[i] as f64 - low[i.saturating_sub(AHEAD)] as f64;
         let k = (sum / AHEAD as f64) as f32;
         v[i] = [v[i][0] * k, v[i][1] * k];
     }

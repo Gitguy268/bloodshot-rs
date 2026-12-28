@@ -1,0 +1,37 @@
+{
+  "version": 1, "rate": 30, "size": [1920, 1080], "bpm": 100, "shutter_deg": 180, "shutter_samples": 8,
+  "markers": {"word": "b1", "line": "b2", "sub": "b3", "out": "4.2s"},
+  "media": {
+    "sky": {"type": "gradient", "from": "#0B1220", "to": "#23324A", "angle": 70},
+    "sun": {"type": "gradient", "from": "#FF8A4C", "to": "#FF8A4C00", "radial": true},
+    "word": {"type": "text", "text": "SMALL TOOLS", "size": 250, "tracking_em": 0.02, "color": "#FFF4E6",
+      "animator": {"ty": 150, "opacity": 0, "rotation": 8, "selector": {"shape": "ramp_up", "end": 0.4, "offset": [{"at": 0, "value": -0.4, "ease": "bezier", "bezier": [0.2, 0, 0.1, 1]}, {"at": "1.1s", "value": 1}]}}},
+    "line": {"type": "path", "viewbox": [1200, 40], "commands": "M10 24 C250 2 420 34 640 18 S1010 10 1190 22", "stroke": "#FF8A4C", "stroke_width": 9,
+      "trim_end": [{"at": 0, "value": 0, "ease": "bezier", "bezier": [0.38, 0, 0.21, 1]}, {"at": "0.7s", "value": 100}]},
+    "sub": {"type": "text", "text": "do one thing and get out of the way", "size": 64, "color": "#C9D6E8"},
+    "dust": {"type": "particles", "seed": 9, "rate": 26, "life_ms": 4200, "life_random": 0.4, "shape": "box", "extent": [960, 420], "speed": 22, "speed_random": 0.8, "angle": -80, "spread": 60, "size": [0, 5, 0], "color": "#FFD9B0", "alpha": 0.55, "fade": [0, 1, 0]},
+    "finish": {"type": "adjustment"},
+    "sound": {"type": "synth", "notes": [
+      {"kind": "pad", "at": 0, "dur": "4.6s", "freq": 110, "gain_db": -22},
+      {"kind": "whoosh", "at": "0.35s", "dur": "0.6s", "gain_db": -20, "pan": -0.4},
+      {"kind": "kick", "at": "b1", "gain_db": -8},
+      {"kind": "tick", "at": "b2", "gain_db": -14, "pan": -0.5},
+      {"kind": "bell", "at": "b3", "freq": 659.3, "gain_db": -15, "pan": 0.2},
+      {"kind": "bell", "at": "b4", "freq": 880, "gain_db": -20, "pan": 0.4}
+    ]}
+  },
+  "groups": {
+    "card": {"transform": {"scale_x": [{"at": 0, "value": 1}, {"at": "5s", "value": 1.05}], "scale_y": [{"at": 0, "value": 1}, {"at": "5s", "value": 1.05}], "opacity": [{"at": "@out", "value": 1, "ease": "smooth"}, {"at": "4.8s", "value": 0}]}}
+  },
+  "clips": [
+    {"id": "sky", "src": "sky", "track": 0, "at": 0, "duration": "5s"},
+    {"id": "sun", "src": "sun", "track": 1, "at": 0, "duration": "5s", "rect": [960, 380, 1500, 1500], "opacity": [{"at": 0, "value": 0, "ease": "smooth"}, {"at": "2s", "value": 0.42}]},
+    {"id": "dust", "src": "dust", "track": 2, "at": 0, "duration": "5s", "blend": "add"},
+    {"id": "word", "src": "word", "track": 3, "at": "@word", "duration": "4.4s", "rect": [160, 330, 1600, 320], "parent": "card"},
+    {"id": "line", "src": "line", "track": 4, "at": "@line", "duration": "3.8s", "rect": [360, 640, 1200, 40], "parent": "card"},
+    {"id": "sub", "src": "sub", "track": 5, "at": "@sub", "duration": "3.2s", "rect": [260, 710, 1400, 110], "parent": "card", "opacity": [{"at": 0, "value": 0, "ease": "smooth"}, {"at": 12, "value": 1}], "transform": {"ty": [{"at": 0, "value": 30, "ease": "spring", "spring": [0.4, 0]}, {"at": 24, "value": 0}]}},
+    {"id": "finish", "src": "finish", "track": 6, "at": 0, "duration": "5s", "effects": [{"type": "film_grain", "amount": 0.7}]},
+    {"id": "sound", "src": "sound", "track": 7, "at": 0, "duration": "5s", "fade_out": "0.6s"}
+  ],
+  "master": {"lufs": -14, "peak_db": -1}
+}

@@ -17,7 +17,7 @@ pub fn cores() -> usize { std::thread::available_parallelism().map_or(4, |n| n.g
 /// Threads are split between frames first, then inside 3D pictures.
 pub fn frames<T: Send>(film: &Film, list: &[usize], threads: usize, draft: bool, work: impl Fn(Plane) -> T + Sync, mut done: impl FnMut(usize, T) -> Result<(), String>) -> Result<(), String> {
     // Each frame in flight takes a few float pictures, so very large films use fewer at a time.
-    let room = (1_500_000_000 / (film.size[0] * film.size[1] * 16 * 4)).max(1);
+    let room = (800_000_000 / (film.size[0] * film.size[1] * 16 * 4)).max(1);
     let n = threads.min(list.len()).min(room).max(1);
     let r = Renderer::new(film, (threads / n).max(1), draft);
     let next = AtomicUsize::new(0);

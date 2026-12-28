@@ -122,10 +122,10 @@ fn sweep(p: &[V3], r0: f32, r1: f32, segments: usize, closed: bool) -> Mesh {
     let mut u = unit(cross(first, if first[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
     let start = u;
     let mut frames = vec![];
-    for i in 0..m {
+    for (i, at) in c.iter().enumerate().take(m) {
         let w = way(i);
         u = unit(sub(u, mul(w, dot(u, w))));
-        frames.push((c[i], u, cross(w, u)));
+        frames.push((*at, u, cross(w, u)));
     }
     // A closed loop spreads the leftover twist over its whole length.
     let (_, e, ev) = frames[m - 1];
@@ -228,7 +228,7 @@ fn extrude(lines: Vec<Vec<P2>>, depth: f32, bevel: f32) -> Mesh {
     let mut out = vec![];
     let z3 = |p: P2, z: f32| [p[0] as f32, p[1] as f32, z];
     let map = |p: P2| [p[0] as f32, p[1] as f32];
-    for i in (0..loops.len()).filter(|i| level[*i] % 2 == 0) {
+    for i in (0..loops.len()).filter(|i| level[*i].is_multiple_of(2)) {
         let holes: Vec<&Vec<P2>> = (0..loops.len()).filter(|j| level[*j] == level[i] + 1 && inside(loops[*j][0], &loops[i])).map(|j| &caps[j]).collect();
         let (p, t) = triangulate(&caps[i], &holes);
         for [a, b, c] in t {
@@ -508,7 +508,7 @@ pub fn write_glb(parts: &[(String, Mesh, [f32; 4], f32, f32)]) -> Vec<u8> {
     }
     let doc = json!({"asset": {"version": "2.0", "generator": "bloodshot-rs"}, "scene": 0, "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}], "nodes": nodes, "meshes": meshes, "materials": mats, "accessors": acc, "bufferViews": views, "buffers": [{"byteLength": bin.len()}]});
     let mut text = doc.to_string().into_bytes();
-    while text.len() % 4 != 0 { text.push(b' ') }
+    while !text.len().is_multiple_of(4) { text.push(b' ') }
     let mut out = b"glTF\x02\0\0\0".to_vec();
     out.extend(((28 + text.len() + bin.len()) as u32).to_le_bytes());
     out.extend((text.len() as u32).to_le_bytes());

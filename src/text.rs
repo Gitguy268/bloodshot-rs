@@ -61,7 +61,7 @@ impl Face {
     fn kern(&self, a: GlyphId, b: GlyphId) -> f64 {
         let t = self.f.tables();
         if let Some(g) = t.gpos {
-            for feature in g.features.into_iter().filter(|f| f.tag == ttf_parser::Tag::from_bytes(b"kern")) {
+            if let Some(feature) = g.features.into_iter().find(|f| f.tag == ttf_parser::Tag::from_bytes(b"kern")) {
                 for lookup in feature.lookup_indices.into_iter().filter_map(|i| g.lookups.get(i)) {
                     for sub in lookup.subtables.into_iter::<PositioningSubtable>() {
                         let PositioningSubtable::Pair(p) = sub else { continue };

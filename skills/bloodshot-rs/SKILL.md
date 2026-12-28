@@ -1,0 +1,36 @@
+---
+name: bloodshot-rs
+description: Make short films, title cards, motion graphics, captions, product shots and simple 3D scenes as MP4, MOV, GIF or PNG by writing one JSON file and rendering it with the bloodshot-rs command. Use when the user asks for a video, animation, intro, lower third, animated chart or text, sound-synced motion, or a rendered 3D object.
+---
+
+# bloodshot-rs
+
+One JSON file describes the film: `media` holds sources, `clips` puts them on a timeline. Every frame depends only on the file and the frame number, so a still is exactly what the render shows. Every command prints one JSON object; exit code 1 means there are errors.
+
+Needs `ffmpeg` for MP4, MOV, GIF, video, compressed sound and JPEG. Binaries: https://github.com/Gitguy268/bloodshot-rs/releases.
+
+## Work in this order
+
+1. Decide the length, the beats and the one thing the viewer should see at each moment.
+2. Run `bloodshot-rs schema` for the topic list and a minimal film. Read only the topics you need: `schema film`, `schema clip`, `schema keys`, `schema text`. Do not guess field names; unknown fields are errors.
+3. Write `film.json`.
+4. `bloodshot-rs check film.json` until it is clean. Each problem names the path or frame and a fix.
+5. `bloodshot-rs still film.json --sheet 12 -o sheet.png` and look at the picture. Then look at single frames around every cut and hit: `still film.json --at 44,45,46,@hit -o look.png`.
+6. `bloodshot-rs render film.json -o film.mp4`. Report the file, length and size.
+
+Look at stills after every change. `check` cannot see whether something is ugly.
+
+Try a value without editing: `--set media.title.size=120`, or `--set 'clips.title.rect=[0,0,960,540]'`.
+
+## Rules that save time
+
+- Write times as `"1.5s"`, `"@marker"` or `"b3"` (beat 3, needs `bpm`). Name important moments in `markers` and use them for picture and sound.
+- Clip and effect keys count from the start of the clip. Media keys count from source frame 0.
+- One clip per track at a time. A higher track covers a lower one.
+- Text does not wrap or shrink. The built-in font `anton` is a tall headline face; pass a `.ttf` path for body text. Only simple left-to-right scripts are shaped correctly.
+- Motion blur: `shutter_deg` 180 and `shutter_samples` 8.
+- Movement: `ease` `spring` for arrivals, `bezier` [0.38,0,0.21,1] for long moves, `linear` only for constant drift. Stagger by 2 to 4 frames. Hold a title for at least one second.
+- Large areas of one flat colour look cheap. Use a dark gradient, a little `film_grain` on an `adjustment` clip and one accent colour.
+- Sound: a `synth` source has `tick`, `kick`, `bell`, `whoosh`, `riser`, `pad` and more. Put the note on the same marker or beat as the picture. Set `master.lufs` to -14 for the web.
+- 3D: read `schema scene3d`, `camera`, `light`, `material`, `object`, `mesh`. Work with `--draft`, and render the final frames last: a 720p frame with 64 samples takes about 13 seconds on an M4. Without `sky_visible` the background is transparent, so put a clip below it.
+- `model film.json -o out.glb` saves the 3D objects for other programs.

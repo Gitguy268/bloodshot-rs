@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, ffmpeg: brew install ffmpeg }
+          - { os: ubuntu-latest, ffmpeg: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg }
+          - { os: windows-latest, ffmpeg: choco install ffmpeg -y --no-progress }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - run: ${{ matrix.ffmpeg }}
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo build --release
+      - name: Check the example films
+        run: for f in films/*.json; do ./target/release/bloodshot-rs check "$f" || exit 1; done
+      - name: Keep the macOS binary under 1.5 MB
+        if: runner.os == 'macOS'
+        run: size=$(stat -f %z target/release/bloodshot-rs); echo "$size bytes"; test "$size" -lt 1500000
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89 --profile minimal && cargo +1.89 check

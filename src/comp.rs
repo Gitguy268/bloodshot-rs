@@ -110,22 +110,29 @@ impl<'a> Renderer<'a> {
         }
         let taps = self.taps(n);
         let (a, b) = (taps[0], taps[taps.len() - 1]);
+        // Grain on top of everything belongs to the finished exposure, so it is added once, after motion blur.
+        let grain = |i: &usize| {
+            let c = &film.clips[*i];
+            matches!(self.media(c).body, Body::Adjustment) && c.effects.iter().all(|f| f.kind == "film_grain") && !self.moves(*i, &shot, a, b)
+        };
+        let (list, top) = list.split_at(list.iter().rposition(|i| !grain(i)).map_or(0, |i| i + 1));
+        let finish = |mut p: Plane| self.stack(&mut p, top, None, n, &shot).map(|()| p);
         let first = list.iter().position(|i| self.moves(*i, &shot, a, b)).unwrap_or(list.len());
         // An isolated group is drawn as one, so it cannot be split between still and moving parts.
         let first = list[..first].iter().position(|i| self.isolated(*i, None).is_some()).unwrap_or(first);
         let mut base = Plane::new(film.size[0], film.size[1], premul(film.background.unwrap_or([0.0; 4]), 1.0));
         self.stack(&mut base, &list[..first], None, n, &shot)?;
-        if first == list.len() { return Ok(base) }
+        if first == list.len() { return finish(base) }
         let taps = if list.iter().any(|i| self.moves(*i, &shot, a, b)) { taps } else { vec![n] };
         let mut sum = Plane::new(base.w, base.h, [0.0; 4]);
         let k = 1.0 / taps.len() as f32;
         for t in &taps {
             let mut p = base.clone();
             self.stack(&mut p, &list[first..], None, *t, &shot)?;
-            if taps.len() == 1 { return Ok(p) }
+            if taps.len() == 1 { return finish(p) }
             for (s, v) in sum.v.iter_mut().zip(&p.v) { for i in 0..4 { s[i] += v[i] * k } }
         }
-        Ok(sum)
+        finish(sum)
     }
 
     /// Pictures made once per frame: video, nested films and 3D.
@@ -455,7 +462,6 @@ fn dice(seed: u64, i: u64) -> impl FnMut() -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn particles(dst: &mut Plane, p: &Props, bursts: &[(f64, u32)], frame: f64, fps: f64, r: [f64; 4], m: Mat, opacity: f32, mode: u8) {
     let now = frame / fps;
     let seed = p.n("seed", 0.0) as u64;
@@ -522,7 +528,6 @@ fn particles(dst: &mut Plane, p: &Props, bursts: &[(f64, u32)], frame: f64, fps:
 }
 
 /// Position and velocity after `t` seconds. Closed form in free flight, small steps with a floor.
-#[allow(clippy::too_many_arguments)]
 fn fly(mut p: P2, mut v: P2, g: P2, wind: P2, drag: f64, t: f64, floor: Option<[f64; 4]>, damping: f64, friction: f64) -> (P2, P2) {
     let step = |p: P2, v: P2, t: f64| {
         if drag < 1e-6 { return ([0, 1].map(|i| p[i] + v[i] * t + 0.5 * g[i] * t * t), [0, 1].map(|i| v[i] + g[i] * t)) }

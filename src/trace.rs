@@ -32,8 +32,7 @@ impl Bvh {
             let c = items.iter().fold(EMPTY, |a, k| join(a, [mid(*k), mid(*k)]));
             const BINS: usize = 12;
             let mut best = (surface(b) * n as f32, 0, 0);
-            for axis in 0..3 {
-                let w = c[1][axis] - c[0][axis];
+            for (axis, w) in sub(c[1], c[0]).into_iter().enumerate() {
                 if w <= 0.0 { continue }
                 let mut bins = [(EMPTY, 0usize); BINS];
                 for k in items.iter() {
@@ -73,8 +72,8 @@ impl Bvh {
 
     /// Calls `leaf` for every item whose box the ray may enter before `far`; true stops the walk.
     #[inline]
-    fn walk(&self, o: V3, inv: V3, far: &mut f32, mut leaf: impl FnMut(usize, &mut f32) -> bool) -> bool {
-        let mut stack = [(0f32, 0u32, 0u32); 40];
+    fn walk<F: FnMut(usize, &mut f32) -> bool>(&self, start: u32, o: V3, inv: V3, far: &mut f32, leaf: &mut F) -> bool {
+        let mut stack = [(0f32, start, 0u32); 40];
         let mut top = 1;
         while top > 0 {
             top -= 1;
@@ -96,7 +95,12 @@ impl Bvh {
             // Nearest child on top of the stack.
             let from = top;
             for k in 0..4 {
-                if a[k] > b[k] || w.at[k] == u32::MAX || top == 40 { continue }
+                if a[k] > b[k] || w.at[k] == u32::MAX { continue }
+                if top == 40 {
+                    // Very deep trees go on with a new stack.
+                    if if w.n[k] > 0 { (w.at[k]..w.at[k] + w.n[k]).any(|i| leaf(i as usize, far)) } else { self.walk(w.at[k], o, inv, far, leaf) } { return true }
+                    continue;
+                }
                 let mut j = top;
                 while j > from && stack[j - 1].0 < a[k] { stack[j] = stack[j - 1]; j -= 1 }
                 stack[j] = (a[k], w.at[k], w.n[k]);
@@ -365,7 +369,6 @@ impl Light {
 }
 
 impl<'a> World<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(geos: Vec<&'a Geo>, mats: Vec<Material>, objects: Vec<(usize, usize)>, moments: Vec<Moment>, sky_visible: bool, bounces: usize, clamp: f32, seed: u32) -> Self {
         let boxes: Vec<Box3> = objects.iter().enumerate().map(|(i, (g, _))| {
             let b = geos[*g].bvh.all;
@@ -383,11 +386,11 @@ impl<'a> World<'a> {
         let tree = self.tree.as_ref()?;
         let safe = |d: V3| d.map(|v| 1.0 / if v.abs() < 1e-20 { 1e-20f32.copysign(v) } else { v });
         let mut best = None;
-        tree.walk(o, safe(d), &mut far, |k, far| {
+        tree.walk(0, o, safe(d), &mut far, &mut |k, far| {
             let obj = tree.order[k] as usize;
             let (p, g) = (&m.places[obj], self.geos[self.objects[obj].0]);
             let (o, d) = (rows(&p.inv, sub(o, p.at)), rows(&p.inv, d));
-            g.bvh.walk(o, safe(d), far, |k, far| {
+            g.bvh.walk(0, o, safe(d), far, &mut |k, far| {
                 let [p, e1, e2] = g.edges[k];
                 let q = cross(d, e2);
                 let det = dot(e1, q);
@@ -688,6 +691,16 @@ mod tests {
     }
     fn white() -> Material {
         Material { color: [1.0; 3], color2: [0.0; 3], pattern: 0, scale: 1.0, image: None, metal: 0.0, rough: 0.5, ior: 1.5, glass: 0.0, coat: 0.0, coat_rough: 0.1, bump: 0.0, glow: [0.0; 3] }
+    }
+
+    #[test]
+    fn deep_trees_keep_every_item() {
+        // Boxes that double in size make a very lopsided tree.
+        let boxes: Vec<Box3> = (0..120).map(|i| { let r = 1.3f32.powi(i); [[-r; 3], [r; 3]] }).collect();
+        let mut seen = vec![false; boxes.len()];
+        let t = Bvh::new(&boxes);
+        t.walk(0, [0.0; 3], [1.0; 3], &mut 1e30, &mut |k, _| { seen[t.order[k] as usize] = true; false });
+        assert!(seen.iter().all(|s| *s));
     }
 
     #[test]

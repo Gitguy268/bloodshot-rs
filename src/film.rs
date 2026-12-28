@@ -785,7 +785,7 @@ pub fn load(file: &Path, sets: &[String], stack: &[PathBuf]) -> Result<Film, Vec
         let clip_ix = |r: &mut Reader, path: String, v: &Value| {
             let name = v.as_str().unwrap_or("");
             let ix = ids.iter().position(|n| *n == name && !n.is_empty()).filter(|ix| *ix != i);
-            if ix.is_none() { r.bad(&path, format!("unknown clip \"{name}\"{}", nearest(name, ids.iter().copied()))) }
+            if name == ids[i] { r.bad(&path, "a clip cannot use itself") } else if ix.is_none() { r.bad(&path, format!("unknown clip \"{name}\"{}", nearest(name, ids.iter().copied()))) }
             ix
         };
         let only = |r: &mut Reader, field: &str, v: &Value, names: &[&str]| {
