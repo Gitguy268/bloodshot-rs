@@ -285,7 +285,11 @@ fn footage_is_followed_steadied_and_cleaned() {
     };
     let still = |name: &str, film: Value, at: &str| { d.put("t.json", film.to_string()); d.good(&["still", "t.json", "--at", at, "-o", name]); pixels(d.read(name)) };
     let (clean, empty, full) = (still("a.png", video("clean.mp4", json!({})), "20"), still("b.png", video("empty.mp4", json!({})), "20"), still("c.png", video("shot.mp4", json!({})), "20"));
-    assert!(difference(&clean, &empty) < 2.0 && difference(&full, &empty) > 2.0 * difference(&clean, &empty), "{} {}", difference(&clean, &empty), difference(&full, &empty));
+    // Only where the disc was: elsewhere the pictures differ by their compression, which depends on the ffmpeg build.
+    let gap = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
+    let disc_at: Vec<usize> = (0..full.len() / 4).map(|i| i * 4).filter(|i| gap(&full[*i..i + 3], &empty[*i..i + 3]) > 30.0).collect();
+    let there = |v: &[u8]| disc_at.iter().map(|i| gap(&v[*i..i + 3], &empty[*i..i + 3])).sum::<f64>() / disc_at.len() as f64;
+    assert!(disc_at.len() > 1000 && there(&clean) < 0.2 * there(&full), "{} {} {}", disc_at.len(), there(&clean), there(&full));
 
     // The same disc pinned on the clean shot gives the first shot back.
     let mut film = video("clean.mp4", json!({}));

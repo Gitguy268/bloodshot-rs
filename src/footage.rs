@@ -581,9 +581,9 @@ pub fn steady(t: &Track, used: [usize; 2], smooth: f64, most: f64, lock: bool) -
             let back = invert3(&t.way[i]);
             if lock { *out = lerp(&ID, &by(&t.way[from], &back), strength); continue }
             let (mut m, mut sum) = ([[0.0; 3]; 3], 0.0);
-            for j in i.saturating_sub(reach).max(from)..=(i + reach).min(to) {
+            for (j, way) in t.way.iter().enumerate().take((i + reach).min(to) + 1).skip(i.saturating_sub(reach).max(from)) {
                 let g = (-0.5 * ((j as f64 - i as f64) / sigma).powi(2)).exp();
-                let rel = by(&t.way[j], &back);
+                let rel = by(way, &back);
                 for r in 0..3 { for c in 0..3 { m[r][c] += g * rel[r][c] } }
                 sum += g;
             }
