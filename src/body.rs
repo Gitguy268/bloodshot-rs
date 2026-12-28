@@ -58,18 +58,30 @@ fn bone(name: &str) -> Option<usize> {
 }
 
 /// A skeleton at rest.
-pub struct Rig { names: Vec<String>, up: Vec<Option<usize>>, rest: Vec<Aff>, bones: [Option<usize>; 21] }
+pub struct Rig { names: Vec<String>, up: Vec<Option<usize>>, rest: Vec<Aff>, bones: [Option<usize>; 21], /** From +z to the way it faces at rest. */ front: Turn }
 
 /// Where the joints are now, and how far each has turned since rest.
 #[derive(Clone)]
 struct Pose { at: Vec<Aff>, spin: Vec<Turn> }
 
 impl Rig {
-    fn new(names: Vec<String>, up: Vec<Option<usize>>, rest: Vec<Aff>) -> Rig {
+    /// `skip` tells which entries are no joints.
+    fn new(names: Vec<String>, mut up: Vec<Option<usize>>, rest: Vec<Aff>, skip: &dyn Fn(usize) -> bool) -> Rig {
         let mut bones = [None; 21];
         // The deepest spine joint is the chest, whatever the name says first.
-        for (i, n) in names.iter().enumerate() { if let Some(b) = bone(n) && (bones[b].is_none() || b == 2) { bones[b] = Some(i) } }
-        Rig { names, up, rest, bones }
+        for (i, n) in names.iter().enumerate().filter(|n| !skip(n.0)) { if let Some(b) = bone(n) && (bones[b].is_none() || b == 2) { bones[b] = Some(i) } }
+        // Feet and hands that hung loose for the animator's tools follow their limb.
+        for [a, b, c] in ARMS.into_iter().chain(LEGS) { for (b, a) in [(b, a), (c, b)] {
+            let (Some(i), Some(j)) = (bones[b], bones[a]) else { continue };
+            let under = |mut i: usize, j: usize| loop { if i == j { break true } match up[i] { Some(u) => i = u, None => break false } };
+            if !under(i, j) && !under(j, i) { up[i] = Some(j) }
+        } }
+        // The left thigh is on the left of whoever looks ahead.
+        let front = match (bones[LEGS[0][0]], bones[LEGS[1][0]]) {
+            (Some(l), Some(r)) => { let d = sub(rest[l].1, rest[r].1); if d[0].hypot(d[2]) > 1e-6 { about([0.0, 1.0, 0.0], (-d[2]).atan2(d[0])) } else { NONE } }
+            _ => NONE,
+        };
+        Rig { names, up, rest, bones, front }
     }
     fn still(&self) -> Pose { Pose { at: self.rest.clone(), spin: vec![NONE; self.rest.len()] } }
     fn under(&self, j: usize, mut i: usize) -> bool { loop { if i == j { return true } match self.up[i] { Some(u) => i = u, None => return false } } }
@@ -77,7 +89,7 @@ impl Rig {
     fn turn(&self, p: &mut Pose, j: usize, by: &Turn) {
         let c = p.at[j].1;
         let x = (*by, sub(c, rows(by, c)));
-        for i in j..self.up.len() { if self.under(j, i) { p.at[i] = chain(&x, &p.at[i]); p.spin[i] = dot3(by, &p.spin[i]) } }
+        for i in 0..self.up.len() { if self.under(j, i) { p.at[i] = chain(&x, &p.at[i]); p.spin[i] = dot3(by, &p.spin[i]) } }
     }
     fn shift(p: &mut Pose, by: V3) { for a in &mut p.at { a.1 = add(a.1, by) } }
     /// Bends an arm or leg so that its end reaches `to`; `pole` is where the elbow or knee points.
@@ -103,24 +115,31 @@ impl Rig {
     fn follow(&self, other: &Rig, theirs: &Pose) -> Pose {
         let mut p = self.still();
         let size = if other.legs() > 0.0 { self.legs() / other.legs() } else { 1.0 };
+        // Both may face another way at rest.
+        let yaw = dot3(&self.front, &back(&other.front));
         if let (Some(_), Some(b)) = (self.bones[HIPS], other.bones[HIPS]) {
             let (from, to) = (other.rest[b].1, theirs.at[b].1);
             // Heights count from the ground, places from where the motion began.
             let ground = |r: &Rig| LEGS.iter().filter_map(|l| r.bones[l[2]].map(|j| r.rest[j].1[1])).fold(f32::MAX, f32::min);
             let lift = if ground(self) < f32::MAX && ground(other) < f32::MAX { (to[1] - from[1]) * size } else { 0.0 };
-            Rig::shift(&mut p, [(to[0] - from[0]) * size, lift, (to[2] - from[2]) * size]);
+            Rig::shift(&mut p, rows(&yaw, [(to[0] - from[0]) * size, lift, (to[2] - from[2]) * size]));
         }
         let mut lean = [NONE; 21];
         for b in 0..21 {
             let (Some(j), Some(k)) = (self.bones[b], other.bones[b]) else { continue };
-            let end = |r: &Rig, i: usize| r.bones[b + 1].map(|c| sub(r.rest[c].1, r.rest[i].1)).filter(|d| len(*d) > 1e-6);
+            // Without a known joint at the end, the middle of whatever hangs on it will do.
+            let end = |r: &Rig, i: usize| {
+                let next: Vec<V3> = r.bones.get(b + 1).copied().flatten().map_or_else(|| (0..r.up.len()).filter(|c| r.up[*c] == Some(i)).map(|c| r.rest[c].1).collect(), |c| vec![r.rest[c].1]);
+                let mid = mul(next.iter().fold([0.0; 3], |s, p| add(s, *p)), 1.0 / next.len().max(1) as f32);
+                Some(sub(mid, r.rest[i].1)).filter(|d| !next.is_empty() && len(*d) > 1e-6)
+            };
             // Limbs that rest in another direction, such as arms straight out, are lined up first.
             lean[b] = match b % 8 {
-                1 | 2 | 6 | 7 if b >= 6 => match (end(self, j), end(other, k)) { (Some(a), Some(c)) => aim(a, c), _ => NONE },
+                1 | 2 | 6 | 7 if b >= 6 => match (end(self, j), end(other, k)) { (Some(a), Some(c)) => aim(a, rows(&yaw, c)), _ => NONE },
                 0 if b >= 8 => lean[b - 1],
                 _ => NONE,
             };
-            let want = dot3(&theirs.spin[k], &lean[b]);
+            let want = dot3(&dot3(&dot3(&yaw, &theirs.spin[k]), &back(&yaw)), &lean[b]);
             let by = dot3(&want, &back(&p.spin[j]));
             self.turn(&mut p, j, &by);
         }
@@ -141,7 +160,7 @@ fn figure() -> Rig {
         at.extend([[0.03 * x, 0.79, 0.0], a, e, w, [0.052 * x, 0.505, 0.0], [0.055 * x, 0.285, 0.004], [0.057 * x, 0.045, -0.008], [0.06 * x, 0.016, 0.065]]);
         up.extend([Some(2), Some(n), Some(n + 1), Some(n + 2), Some(0), Some(n + 4), Some(n + 5), Some(n + 6)]);
     }
-    Rig::new(BONES.map(String::from).to_vec(), up, at.into_iter().map(|p| (NONE, p)).collect())
+    Rig::new(BONES.map(String::from).to_vec(), up, at.into_iter().map(|p| (NONE, p)).collect(), &|_| false)
 }
 
 /// Round shapes that melt together: two ends with their own sizes, the bone they follow, or a ball with three half sizes.
@@ -211,7 +230,7 @@ impl Skin {
 }
 
 /// A rigged .glb: its points, what carries them, its clips and its face shapes.
-struct Model { p: Vec<V3>, n: Vec<V3>, uv: Vec<[f32; 2]>, w: Vec<[(usize, f32); 4]>, tris: Vec<[u32; 3]>, /** Joint and the way into it, for the numbers in `w`. */ carry: Vec<(usize, Aff)>, nodes: Vec<(V3, [f32; 4], V3)>, clips: Vec<Clip>, shapes: Vec<(String, Vec<(u32, V3)>)> }
+struct Model { p: Vec<V3>, n: Vec<V3>, uv: Vec<[f32; 2]>, w: Vec<[(usize, f32); 4]>, tris: Vec<[u32; 3]>, /** Joint and the way into it, for the numbers in `w`. */ carry: Vec<(usize, Aff)>, nodes: Vec<(V3, [f32; 4], V3)>, up: Vec<Option<usize>>, clips: Vec<Clip>, shapes: Vec<(String, Vec<(u32, V3)>)> }
 struct Clip { name: String, long: f32, lines: Vec<(usize, u8, Vec<f32>, Vec<Vec<f32>>, bool)> }
 
 impl Model {
@@ -237,7 +256,7 @@ impl Model {
         let mut rest: Vec<M4> = vec![];
         for (i, up) in &order { let m = to_parent(&raw[*i]); rest.push(up.map_or(m, |u| times(&rest[u], &m))) }
         let names = order.iter().map(|(i, _)| raw[*i]["name"].as_str().unwrap_or("").to_string()).collect();
-        let mut m = Model { p: vec![], n: vec![], uv: vec![], w: vec![], tris: vec![], carry: vec![], nodes: order.iter().map(|(i, _)| local(&raw[*i])).collect(), clips: vec![], shapes: vec![] };
+        let mut m = Model { p: vec![], n: vec![], uv: vec![], w: vec![], tris: vec![], carry: vec![], nodes: order.iter().map(|(i, _)| local(&raw[*i])).collect(), up: order.iter().map(|o| o.1).collect(), clips: vec![], shapes: vec![] };
         for (k, (i, _)) in order.iter().enumerate() {
             let n = &raw[*i];
             let Some(mesh) = n["mesh"].as_u64() else { continue };
@@ -278,8 +297,8 @@ impl Model {
                 }
             }
         }
-        for c in list(&f.doc["animations"]) {
-            let mut clip = Clip { name: c["name"].as_str().unwrap_or("").into(), long: 0.0, lines: vec![] };
+        for (i, c) in list(&f.doc["animations"]).iter().enumerate() {
+            let mut clip = Clip { name: c["name"].as_str().map_or_else(|| format!("clip {i}"), String::from), long: 0.0, lines: vec![] };
             for l in list(&c["channels"]) {
                 let (Some(node), Some(s)) = (l["target"]["node"].as_u64().and_then(|n| new.get(n as usize)), l["sampler"].as_u64()) else { continue };
                 let kind = match l["target"]["path"].as_str() { Some("translation") => 0, Some("rotation") => 1, Some("scale") => 2, _ => continue };
@@ -295,7 +314,7 @@ impl Model {
             m.clips.push(clip);
         }
         let finite = rest.iter().all(|m| m.as_flattened().iter().all(|v| v.is_finite())) && m.p.iter().all(|p| p.iter().all(|v| v.is_finite()));
-        (finite && !m.tris.is_empty()).then(|| (Rig::new(names, order.iter().map(|o| o.1).collect(), rest.iter().map(aff).collect()), m))
+        (finite && !m.tris.is_empty()).then(|| (Rig::new(names, m.up.clone(), rest.iter().map(aff).collect(), &|i| raw[order[i].0]["mesh"].is_u64()), m))
     }
 
     fn play(&self, rig: &Rig, c: &Clip, t: f32) -> Pose {
@@ -313,7 +332,7 @@ impl Model {
             }
         }
         let mut at: Vec<Aff> = vec![];
-        for (n, up) in now.iter().zip(&rig.up) { let m = aff(&placed(n.0, n.1, n.2)); at.push(up.map_or(m, |u| chain(&at[u], &m))) }
+        for (n, up) in now.iter().zip(&self.up) { let m = aff(&placed(n.0, n.1, n.2)); at.push(up.map_or(m, |u| chain(&at[u], &m))) }
         let spin = at.iter().zip(&rig.rest).map(|(a, r)| { let (a, r) = (even(&a.0), even(&r.0)); dot3(&a, &back(&r)) }).collect();
         Pose { at, spin }
     }
@@ -343,7 +362,7 @@ fn even(m: &Turn) -> Turn {
 }
 
 /// Motion capture: a skeleton and its turns for every frame.
-pub struct Capture { rig: Rig, order: Vec<Vec<u8>>, step: f32, frames: Vec<Vec<f32>> }
+pub struct Capture { rig: Rig, order: Vec<Vec<u8>>, step: f32, frames: Vec<Vec<f32>>, /** How far the floor of the recording is from the feet at rest. */ floor: f32 }
 
 impl Capture {
     pub fn parse(s: &str) -> Result<Capture, String> {
@@ -385,9 +404,16 @@ impl Capture {
         if v.len() < wide { return Err(bad("no motion")) }
         let mut rest: Vec<Aff> = vec![];
         for (o, u) in off.iter().zip(&up) { rest.push((NONE, u.map_or(*o, |u: usize| add(rest[u].1, *o)))) }
-        let rig = Rig::new(names, up, rest);
+        let rig = Rig::new(names, up, rest, &|_| false);
         if rig.bones[HIPS].is_none() || rig.legs() <= 0.0 { return Err(bad("its joints need names like Hips, LeftUpLeg, LeftLeg and LeftFoot")) }
-        Ok(Capture { rig, order, step, frames: v.chunks_exact(wide).take(n as usize).map(<[f32]>::to_vec).collect() })
+        let mut c = Capture { rig, order, step, frames: v.chunks_exact(wide).take(n as usize).map(<[f32]>::to_vec).collect(), floor: 0.0 };
+        // Where the feet are at their lowest, but for a few stray frames.
+        let feet: Vec<usize> = LEGS.iter().filter_map(|l| c.rig.bones[l[2]]).collect();
+        let part = c.frames.len().div_ceil(2000);
+        let mut low: Vec<f32> = (0..c.frames.len()).step_by(part).map(|i| { let p = c.at(i as f32 * step, false); feet.iter().map(|j| p.at[*j].1[1]).fold(f32::MAX, f32::min) }).collect();
+        low.sort_by(f32::total_cmp);
+        c.floor = feet.iter().map(|j| c.rig.rest[*j].1[1]).fold(f32::MAX, f32::min) - low[low.len() / 50];
+        Ok(c)
     }
 
     fn at(&self, t: f32, repeat: bool) -> Pose {
@@ -419,15 +445,11 @@ impl Capture {
             let l = (crate::sim::matrix(q), p);
             at.push(self.rig.up[j].map_or(l, |u| chain(&at[u], &l)));
         }
-        // Start where the figure stands, at the height that was recorded.
-        let hips = self.rig.bones[HIPS].unwrap_or(0);
-        let feet = LEGS.iter().filter_map(|l| self.rig.bones[l[2]]).map(|j| self.rig.rest[j].1[1]).fold(f32::MAX, f32::min);
+        // Start where the figure stands, on the floor.
+        let home = self.rig.rest[self.rig.bones[HIPS].unwrap_or(0)].1;
         let first = one(&self.frames[0])[0].0;
-        let low = self.rig.rest[hips].1[1] - feet;
-        let home = self.rig.rest[hips].1;
         let mut p = Pose { spin: at.iter().map(|a| a.0).collect(), at };
-        // The floor of the recording is where its rest skeleton would stand on its legs.
-        Rig::shift(&mut p, [home[0] - first[0], feet + low - low.min(first[1].max(low * 0.5)) + if first[1] > low * 1.3 { low - first[1] } else { 0.0 }, home[2] - first[2]]);
+        Rig::shift(&mut p, [home[0] - first[0], self.floor, home[2] - first[2]]);
         p
     }
 }
@@ -437,7 +459,7 @@ enum Look { Figure { size: f32, parts: Vec<(usize, Skin)>, head: Vec<Lump>, grow
 pub struct Body { rig: Rig, puppet: Rig, look: Look, motion: Option<Props>, capture: Option<Capture>, speech: Option<Vec<[f32; 2]>>, joints: Vec<(usize, Track)>, reach: Vec<([usize; 3], Track)> }
 
 /// What the scene knows and a body needs: seconds, the way from the world into the body, and the wind there.
-pub struct Now<'a> { pub t: f64, pub fps: f64, pub inside: &'a dyn Fn(V3) -> V3, pub down: V3, pub blow: &'a dyn Fn(V3) -> V3 }
+pub struct Now<'a> { pub t: f64, pub fps: f64, pub inside: &'a dyn Fn(V3) -> V3, /** How the body is turned at a frame. */ pub turn: &'a dyn Fn(f64) -> [V3; 3], pub straight: bool, pub down: V3, pub blow: &'a (dyn Fn(V3) -> V3 + Sync) }
 
 impl Body {
     /// `mat` names a material; the last two are for eyes and the inside of the mouth.
@@ -523,6 +545,10 @@ impl Body {
             let names: Vec<&str> = match &self.look { Look::Model(_, m) => m.clips.iter().map(|c| c.name.as_str()).collect(), _ => vec![] };
             if !names.contains(&p.s("clip")) { r.bad(&at("clip"), if names.is_empty() { "this mesh has no clips".to_string() } else { format!("unknown clip; this file has {}", names.join(", ")) }) }
         }
+        if self.rig.legs() <= 0.0 && (v.get("type").is_some_and(|t| t != "still") || p.get("bvh").is_some() || p.get("reach").is_some()) {
+            let known: Vec<&str> = self.rig.names.iter().map(String::as_str).filter(|n| !n.is_empty()).take(12).collect();
+            r.bad(path, format!("the joints of this model are not recognized ({}); only its clips and joints by name can be used", known.join(", ")));
+        }
         if p.get("speech").is_some() {
             let f = r.file(&at("speech"), p.s("speech"));
             if f.is_file() { match crate::audio::mouth(&f) { Ok(m) => self.speech = Some(m), Err(e) => r.bad(&at("speech"), e) } }
@@ -549,8 +575,8 @@ impl Body {
     /// Strides a second at a speed in heights a second. Steps get longer and faster together, as with people.
     fn stride(run: bool, speed: f32) -> f32 { (if run { 1.25 + 0.1 * speed } else { (0.66 + 0.4 * speed).min(1.5) }) * (speed / 0.3).min(1.0) }
 
-    /// The built-in motions, on the figure's own skeleton for a height of 1, after `turns` strides and `go` heights.
-    fn act(&self, kind: &str, t: f32, speed: f32, turns: f32, go: f32) -> Pose {
+    /// The built-in motions, on the figure's own skeleton for a height of 1, after `turns` strides and moved by `go` heights.
+    fn act(&self, kind: &str, t: f32, speed: f32, turns: f32, go: V3) -> Pose {
         let r = &self.puppet;
         let mut p = r.still();
         let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
@@ -632,7 +658,7 @@ impl Body {
             let across = rows(&p.spin[a], x);
             r.turn(&mut p, f, &about(across, -bend));
         }
-        Rig::shift(&mut p, [0.0, 0.0, go]);
+        Rig::shift(&mut p, go);
         p
     }
 
@@ -652,21 +678,23 @@ impl Body {
                 c.map_or_else(|| self.rig.still(), |c| m.play(&self.rig, c, if q.b("loop") && c.long > 0.0 { t.max(0.0) % c.long } else { t.max(0.0) }))
             }
             (Look::Model(..), _) if kind == "still" => self.rig.still(),
-            (Look::Figure { .. }, _) if kind == "still" => self.act("stand", 0.0, 0.0, 0.0, 0.0),
+            (Look::Figure { .. }, _) if kind == "still" => self.act("stand", 0.0, 0.0, 0.0, [0.0; 3]),
             _ => {
                 let speed = |t: f32| q.f("speed", n("start") + f64::from(t) * now.fps) / size.max(1e-3);
-                let (t, mut turns, mut go) = (t.max(0.0), 0.0, 0.0);
+                let (t, mut turns, mut way) = (t.max(0.0), 0.0, [0.0; 3]);
+                // Ahead at a second, for a body that may turn while it walks.
+                let facing = |t: f32| dot3(&(now.turn)(n("start") + f64::from(t) * now.fps), &self.rig.front);
                 if kind == "walk" || kind == "run" {
-                    let steps = if q.track("speed").is_some_and(|k| k.is_static()) { 1 } else { (t * 30.0).ceil().clamp(1.0, 36000.0) as usize };
+                    let steps = if q.track("speed").is_some_and(|k| k.is_static()) && now.straight { 1 } else { (t * 30.0).ceil().clamp(1.0, 36000.0) as usize };
                     for i in 0..steps {
                         // Whole thirtieths of a second first, so every frame adds up the same parts.
                         let (a, b) = if steps == 1 { (0.0, t) } else { (i as f32 / 30.0, ((i + 1) as f32 / 30.0).min(t)) };
                         let v = speed((a + b) / 2.0);
                         turns += Self::stride(kind == "run", v) * (b - a);
-                        go += v * (b - a);
+                        way = add(way, rows(&facing((a + b) / 2.0), [0.0, 0.0, v * (b - a)]));
                     }
                 }
-                let p = self.act(kind, t, speed(t), turns, if q.b("in_place") { 0.0 } else { go });
+                let p = self.act(kind, t, speed(t), turns, if q.b("in_place") { [0.0; 3] } else { rows(&back(&facing(t)), way) });
                 if matches!(self.look, Look::Figure { .. }) { p } else { self.rig.follow(&self.puppet, &p) }
             }
         };
@@ -681,6 +709,7 @@ impl Body {
             let to = mul((now.inside)(std::array::from_fn(|i| k.at(now.t, i) as f32)), 1.0 / unit_size);
             let i = usize::from(limb[0] > 9);
             let body = self.rig.bones[2].map_or(NONE, |j| pose.spin[j]);
+            let body = dot3(&body, &self.rig.front);
             let pole = if limb[0] % 8 == 6 { rows(&body, [if i == 0 { 0.5 } else { -0.5 }, -0.7, -0.6]) } else { rows(&body, [0.0, 0.1, 1.0]) };
             self.rig.reach(&mut pose, *limb, to, pole);
         }
@@ -688,7 +717,7 @@ impl Body {
             let to = mul((now.inside)(l.map(|v| v as f32)), 1.0 / unit_size);
             for (b, share) in [(3, 0.35), (4, 1.0)] {
                 let Some(b) = self.rig.bones[b] else { continue };
-                let ahead = rows(&pose.spin[j], [0.0, 0.0, 1.0]);
+                let ahead = rows(&dot3(&pose.spin[j], &self.rig.front), [0.0, 0.0, 1.0]);
                 let way = unit(sub(to, pose.at[j].1));
                 // A neck turns only so far.
                 let far = dot(ahead, way).clamp(-1.0, 1.0).acos();
@@ -728,7 +757,8 @@ impl Body {
                     face.extend(egg(c, e, NONE));
                     // Brows lift a little with every loud word.
                     let b = front(0.021 * x, 0.9505 + 0.004 * open + 0.002 * smile);
-                    face.extend(egg(b, [0.0115, 0.0019, 0.0028].map(|v| v * grow), about([0.0, 0.0, 1.0], -0.12 * x)));
+                    // Bent back at the side, like the forehead.
+                    face.extend(egg(add(b, [0.0, 0.0, 0.0008 * grow]), [0.0115, 0.0019, 0.0026].map(|v| v * grow), dot3(&about([0.0, 1.0, 0.0], 0.42 * x), &about([0.0, 0.0, 1.0], -0.12 * x))));
                 }
                 place(&mut face);
                 out.push((*eyes, face));
@@ -775,7 +805,7 @@ mod tests {
         let b = body();
         for (kind, speed) in [("walk", 0.4), ("walk", 0.8), ("walk", 1.1), ("run", 1.4), ("run", 2.2)] {
             let rate = Body::stride(kind == "run", speed);
-            let at = |i: usize| { let t = i as f32 / 200.0; b.act(kind, t, speed, t * rate, t * speed) };
+            let at = |i: usize| { let t = i as f32 / 200.0; b.act(kind, t, speed, t * rate, [0.0, 0.0, t * speed]) };
             let (mut flat, mut worst) = (0, 0.0f32);
             for i in 0..400 {
                 let (p, q) = (at(i), at(i + 1));
@@ -801,6 +831,51 @@ mod tests {
         assert!(len(sub(p.at[ARMS[0][2]].1, to)) < 1e-3);
         for (n, b) in [("mixamorig:LeftForeArm", 7), ("upper_arm.R", 14), ("calf_l", 10), ("RightToeBase", 20), ("pelvis", 0), ("lShldr", 6), ("Spine2", 2), ("J_Bip_L_Hand", 8)] { assert_eq!(bone(n), Some(b), "{n}") }
         for n in ["LeftHandThumb1", "hair", "", "l", "eye.L"] { assert_eq!(bone(n), None, "{n}") }
+    }
+
+    /// A stick of three points on two joints, with a clip that turns the upper one and a face shape.
+    fn stick() -> Vec<u8> {
+        let f = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let one = |y: f32| [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, y, 0.0, 1.0];
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let parts = [
+            f(&[0.0, 0.0, 0.0, 0.1, 1.0, 0.0, 0.0, 2.0, 0.0]), vec![0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0], f(&[1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            f(&[one(0.0), one(-1.0)].concat()), f(&[0.0, 1.0]), f(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, h, h]), f(&[0.0; 9].map(|_: f32| 0.5)),
+        ];
+        let (mut bin, mut views) = (vec![], vec![]);
+        for p in parts { views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": p.len()})); bin.extend(p) }
+        let acc = |v: usize, t: &str, c: usize, k: usize| serde_json::json!({"bufferView": v, "type": t, "count": c, "componentType": k});
+        let doc = serde_json::json!({"asset": {"version": "2.0"}, "bufferViews": views, "buffers": [{"byteLength": bin.len()}],
+            "accessors": [acc(0, "VEC3", 3, 5126), acc(1, "VEC4", 3, 5121), acc(2, "VEC4", 3, 5126), acc(3, "MAT4", 2, 5126), acc(4, "SCALAR", 2, 5126), acc(5, "VEC4", 2, 5126), acc(6, "VEC3", 3, 5126)],
+            "nodes": [{"name": "low", "children": [1]}, {"name": "high", "translation": [0, 1, 0]}, {"mesh": 0, "skin": 0}], "skins": [{"joints": [0, 1], "inverseBindMatrices": 3}],
+            "meshes": [{"extras": {"targetNames": ["mouthOpen"]}, "primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}, "targets": [{"POSITION": 6}]}]}],
+            "animations": [{"channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}], "samplers": [{"input": 4, "output": 5}]}]});
+        let mut j = doc.to_string().into_bytes();
+        while !j.len().is_multiple_of(4) { j.push(b' ') }
+        let w = |n: usize| (n as u32).to_le_bytes();
+        [&b"glTF"[..], &w(2), &w(28 + j.len() + bin.len()), &w(j.len()), b"JSON", &j, &w(bin.len()), b"BIN\0", &bin].concat()
+    }
+
+    #[test]
+    fn rigged_models_play_their_clips() {
+        let b = stick();
+        let (rig, m) = Model::open(&b).unwrap();
+        assert_eq!(m.clips[0].name, "clip 0");
+        let top = |t: f32, open: f32| m.mesh(&m.play(&rig, &m.clips[0], t), &|n| if n == "mouthopen" { open } else { 0.0 })[0].p;
+        let near = |a: V3, b: V3| assert!(len(sub(a, b)) < 1e-5, "{a:?} {b:?}");
+        near(top(0.0, 0.0)[2], [0.0, 2.0, 0.0]);
+        // A quarter turn around the joint at a height of 1; the point between both joints goes half as far.
+        near(top(1.0, 0.0)[2], [-1.0, 1.0, 0.0]);
+        near(top(1.0, 0.0)[1], [0.05, 1.05, 0.0]);
+        near(top(5.0, 0.0)[0], [0.0; 3]);
+        near(top(0.0, 1.0)[2], [0.5, 2.5, 0.5]);
+        // Damaged files get refused or read, never a crash.
+        let mut seed = 1;
+        for _ in 0..3000 {
+            let mut c = b.clone();
+            for _ in 0..3 { seed = crate::fx::pcg(seed); let i = 20 + seed as usize % (c.len() - 20); seed = crate::fx::pcg(seed); c[i] = seed as u8 }
+            if let Some((rig, m)) = Model::open(&c) { for k in &m.clips { m.mesh(&m.play(&rig, k, 0.5), &|_| 0.5); } }
+        }
     }
 
     #[test]

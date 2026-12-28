@@ -10,7 +10,7 @@ use crate::fluid::{Fluid, Kept};
 use crate::body::{Body, Now};
 use crate::nature::{self, Hair, Tree};
 use crate::sim::{self, Field, Group, Keys, Piece, Pose, Run, Sim};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Things whose mesh is made again for every frame, with the space of their object.
@@ -133,7 +133,7 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
                         continue;
                     }
                     let first = seen.iter().find(|s| s.0 == shape).map(|s| s.1).unwrap_or_else(|| {
-                        geos.extend(Tree::new(&q).parts([0.0; 3], 0.0, 0.0).iter().map(|m| Geo::new(m)));
+                        geos.extend(Tree::new(&q).parts([0.0; 3], 0.0, 0.0).into_iter().map(Geo::new));
                         seen.push((shape.clone(), geos.len() - 2));
                         geos.len() - 2
                     });
@@ -151,7 +151,7 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
         }
         // Equal meshes are built once.
         let mesh = seen.iter().find(|s| s.0 == shape).map(|s| s.1).unwrap_or_else(|| {
-            geos.push(Geo::new(&mesh::build(r, &format!("{at}.mesh"), &shape)));
+            geos.push(Geo::new(mesh::build(r, &format!("{at}.mesh"), &shape)));
             seen.push((shape.clone(), geos.len() - 1));
             geos.len() - 1
         });
@@ -264,7 +264,7 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
             anchored.push(match br.s("anchor") { "top" => near(1, true), "all" => true, "none" => false, "edges" => (0..3).filter(|k| hi[*k] - lo[*k] > len(sub(hi, lo)) * 0.2).any(|k| near(k, true) || near(k, false)), _ => near(1, false) });
             for (m, mat, tag) in [(skin, mat, "shard"), (cut, inner, "break")] {
                 if m.is_empty() { continue }
-                geos.push(Geo::new(&m));
+                geos.push(Geo::new(m));
                 objects.push(Object { mesh: geos.len() - 1, mat, p: o.clone(), scale: Track::constant(vec![1.0]), name: format!("{name} {tag} {}", pieces.len()), piece: Some(pieces.len()) });
             }
             pieces.push(p);
@@ -368,7 +368,8 @@ impl Scene {
     }
 
     /// The meshes of everything alive with their objects and materials, in the space of the object.
-    fn alive(&self, p: &Props, t: f64) -> Vec<(&Object, usize, mesh::Mesh)> {
+    /// The last value tells that it stays put while the shutter is open: a body that walked turns where it is, not around its `pos`.
+    fn alive(&self, p: &Props, t: f64) -> Vec<(&Object, usize, mesh::Mesh, bool)> {
         let (wind, gust, s) = (p.v3("wind", t), p.f("gust", t), t / self.fps);
         let mut out = vec![];
         for (o, l) in self.life.iter().filter(|l| l.0.p.b("visible")) {
@@ -380,10 +381,10 @@ impl Scene {
                 turned(mul(wind, (1.0 + gust * 2.0 * crate::fx::fbm(mul(q, 0.8), 11, 3)).max(0.0)))
             };
             match l {
-                Life::Sea(q) => out.push((o, o.mat, nature::ocean(q, s))),
-                Life::Tree(tree, leaf) => { let [a, b] = tree.parts(turned(wind), gust, s); out.extend([(o, o.mat, a), (o, *leaf, b)]) }
-                Life::Fur(m, h) => out.push((o, o.mat, h.mesh(self.geos[*m].tris(), down, &blow, None))),
-                Life::Body(b) => out.extend(b.meshes(&Now { t, fps: self.fps, inside: &|q| rows(&at.inv, sub(q, at.at)), down, blow: &blow }).into_iter().map(|(mat, m)| (o, mat, m))),
+                Life::Sea(q) => out.push((o, o.mat, nature::ocean(q, s), false)),
+                Life::Tree(tree, leaf) => { let [a, b] = tree.parts(turned(wind), gust, s); out.extend([(o, o.mat, a, false), (o, *leaf, b, false)]) }
+                Life::Fur(m, h) => out.push((o, o.mat, h.mesh(self.geos[*m].tris(), down, &blow, None), false)),
+                Life::Body(b) => out.extend(b.meshes(&Now { t, fps: self.fps, turn: &|t| mesh::rotation(o.p.v3("rot", t)), straight: o.p.track("rot").is_none_or(Track::is_static), inside: &|q| rows(&at.inv, sub(q, at.at)), down, blow: &blow }).into_iter().map(|(mat, m)| (o, mat, m, o.p.track("rot").is_some_and(|k| !k.is_static())))),
             }
         }
         out
@@ -409,8 +410,23 @@ impl Scene {
             let c = &self.mats[mat];
             (o.name.clone(), m, [c.color[0], c.color[1], c.color[2], 1.0], c.metal, c.rough)
         };
-        self.objects.iter().filter(|o| o.p.b("visible")).map(|o| show(o, o.mat, self.geos[o.mesh].tris())).chain(soft).chain(self.alive(p, t).iter().map(|(o, mat, m)| show(o, *mat, m))).collect()
+        self.objects.iter().filter(|o| o.p.b("visible")).map(|o| show(o, o.mat, self.geos[o.mesh].tris())).chain(soft).chain(self.alive(p, t).iter().map(|(o, mat, m, _)| show(o, *mat, m))).collect()
     }
+}
+
+/// A place among the frames that may hold large meshes.
+struct Room;
+static TAKEN: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+impl Room {
+    fn enter() -> Room {
+        let mut n = TAKEN.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= 2 { n = TAKEN.1.wait(n).unwrap_or_else(|e| e.into_inner()) }
+        *n += 1;
+        Room
+    }
+}
+impl Drop for Room {
+    fn drop(&mut self) { *TAKEN.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1; TAKEN.1.notify_one() }
 }
 
 /// `open` is the shutter time in source frames, around `t`.
@@ -418,25 +434,27 @@ pub fn render(s: &Scene, p: &Props, t: f64, open: f64, size: [usize; 2], threads
     let n = if open > 0.0 && s.moves(p, t - open / 2.0, t + open / 2.0) { 16 } else { 1 };
     let shown: Vec<&Object> = s.objects.iter().filter(|o| o.p.b("visible")).collect();
     // shortcut: soft things stand still while the shutter is open, one mesh for each moment when that shows.
-    let made: Vec<Geo> = s.physics.as_ref().filter(|_| !s.soft.is_empty()).map_or(vec![], |f| f.soft(p, t)).iter().map(|m| Geo::new(m)).collect();
-    let alive = s.alive(p, t);
-    let skins: Vec<Geo> = alive.iter().map(|a| Geo::new(&a.2)).collect();
+    let made: Vec<Geo> = s.physics.as_ref().filter(|_| !s.soft.is_empty()).map_or(vec![], |f| f.soft(p, t)).into_iter().map(Geo::new).collect();
+    // Hair and leaves of one frame take hundreds of megabytes, so few frames hold them at the same time.
+    let _room = (!s.life.is_empty()).then(Room::enter);
+    let (alive, skins): (Vec<_>, Vec<Geo>) = s.alive(p, t).into_iter().map(|(o, mat, m, stays)| ((o, mat, stays), Geo::new(m))).unzip();
     let geos: Vec<&Geo> = s.geos.iter().chain(&made).chain(&skins).collect();
     let still = Place { m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at: [0.0; 3], inv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     let soft: Vec<(usize, usize)> = s.soft.iter().filter(|o| o.p.b("visible")).map(|o| (s.geos.len() + o.mesh, o.mat)).collect();
     let gain = p.f("sky_gain", t);
     let outside = s.sun.as_ref().map(|q| {
         let (mut dome, beam, shade) = nature::sky(q, t, t / s.fps, p.v3("wind", t));
-        for v in &mut dome.v { for k in 0..3 { v[k] *= gain } }
+        for v in &mut dome.v { for c in &mut v[..3] { *c *= gain } }
         let half = (q.f("angle", 0.0) / 2.0).max(0.01).to_radians();
         (dome, (nature::sun_way(q, t), half.cos(), mul(beam, gain / (std::f32::consts::PI * half.sin().powi(2))), p.b("sky_visible") && shade < 0.4))
     });
+    let now = t;
     let moments = (0..n).map(|i| {
         let t = t + open * ((i as f64 + 0.5) / n as f64 - 0.5);
         let gain = p.f("sky_gain", t);
         let poses = s.poses(p, t);
         let sky = mul(rgb(p.color("sky")), gain);
-        Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t, &poses)).chain(soft.iter().map(|_| still)).chain(alive.iter().map(|a| place(a.0, t, &poses))).collect(), lights: s.lights.iter().map(|l| light(l, t)).chain(outside.iter().map(|s| (Light::Sun(s.1.0, s.1.1, s.1.2), s.1.3))).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
+        Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t, &poses)).chain(soft.iter().map(|_| still)).chain(alive.iter().map(|a| place(a.0, if a.2 { now } else { t }, &poses))).collect(), lights: s.lights.iter().map(|l| light(l, t)).chain(outside.iter().map(|s| (Light::Sun(s.1.0, s.1.1, s.1.2), s.1.3))).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
     }).collect();
     let int = |f: &str| p.n(f, 0.0) as usize;
     let first = s.geos.len() + made.len();

@@ -14,6 +14,8 @@ pub fn len(a: V3) -> f32 { dot(a, a).sqrt() }
 pub fn unit(a: V3) -> V3 { let l = len(a); if l > 1e-20 { mul(a, 1.0 / l) } else { [0.0, 1.0, 0.0] } }
 pub fn lerp(a: V3, b: V3, t: f32) -> V3 { add(a, mul(sub(b, a), t)) }
 
+/// The GPU reads these as they are, so the layout is fixed.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Tri { pub p: [V3; 3], pub n: [V3; 3], pub uv: [[f32; 2]; 3] }
 

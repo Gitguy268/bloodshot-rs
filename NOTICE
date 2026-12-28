@@ -27,6 +27,8 @@ Catto (Solver2D, Box2D), XPBD by Macklin and Mueller (2016), bending by Bergou
 et al. (2006), and FLIP, the pressure solve and the liquid surface by Zhu and
 Bridson (2005) and Bridson's "Fluid Simulation for Computer Graphics".
 
+The sky follows Nishita et al. (1993) and the waves Gerstner (1802).
+
 Fonts, SIL Open Font License 1.1 (see fonts/OFL.txt)
 
   Anton              Copyright 2020 The Anton Project Authors   built in

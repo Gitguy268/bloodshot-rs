@@ -559,7 +559,7 @@ shoes str ?
 hair any ? ; topic hair; try count 30000, length 0.09, width 0.0009, lie 0.8
 
 ## motion
-- For a figure or a rigged .glb (mesh type file; joints named like Mixamo, Blender or Unreal). A walk or run goes forward from the object's pos by itself, along its own +z; feet don't slide. No motion blur inside the body.
+- For a figure or a rigged .glb (mesh type file; joints named like Mixamo, Blender or Unreal). A walk or run goes forward from the object's pos by itself, the way the body faces (+z for the figure); feet don't slide. rot keys make it walk a curve, or turn where it stands. No motion blur inside the body.
 - Order: type, clip or bvh first, then joints, then reach and look.
 type still|idle|walk|run|sit =idle ; sit: on a seat 0.27 * height above the ground, behind the origin
 speed 0..12 =1.4 k ; m/s for walk and run; key it to 0 to stop

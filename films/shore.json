@@ -1,0 +1,32 @@
+{
+  "version": 1, "rate": 24, "size": [1280, 720], "shutter_deg": 180,
+  "media": {
+    "shore": {
+      "type": "scene3d", "spp": 96, "sky_visible": true, "exposure": 0.7, "wind": [3.5, 0, 1],
+      "camera": {"eye": [{"at": 0, "value": [2.6, 1.5, 6.2]}, {"at": 143, "value": [1.2, 1.5, 5.6]}], "target": [{"at": 0, "value": [-0.7, 1.35, 0]}, {"at": 143, "value": [0.1, 1.35, 0]}], "fov": 40},
+      "sun": {"elevation": 9, "azimuth": 232, "clouds": 0.4, "angle": 1, "seed": 4},
+      "materials": {
+        "sea": {"color": "#0A3A46", "roughness": 0.16, "ior": 1.33},
+        "sand": {"color": "#C8A878", "color2": "#B08F62", "pattern": "noise", "pattern_scale": 0.6, "roughness": 0.95, "bump": 0.25},
+        "grass": {"color": "#9DB85A", "roughness": 0.6, "translucency": 0.5},
+        "bark": {"color": "#6A5442", "roughness": 0.9},
+        "skin": {"color": "#C98F6A", "roughness": 0.5}, "hair": {"color": "#4A2A18", "roughness": 0.35},
+        "coat": {"color": "#E0B23A", "roughness": 0.75}, "jeans": {"color": "#2C4468", "roughness": 0.85}, "boots": {"color": "#33231C", "roughness": 0.45}
+      },
+      "objects": [
+        {"material": "sea", "pos": [0, -0.75, -32], "mesh": {"type": "ocean", "size": [240, 1, 120], "height": 0.5, "length": 11, "heading": 20, "segments": 420}},
+        {"material": "sand", "pos": [0, -8, 5], "rot": [0, 6, 0], "mesh": {"type": "box", "size": [160, 16, 16], "bevel": 1.6}},
+        {"material": "sand", "pos": [-5.2, -0.42, -0.6], "scale": [2.6, 0.5, 1.6], "mesh": {"type": "sphere", "radius": 1, "segments": 48}, "hair": {"material": "grass", "count": 26000, "length": 0.42, "width": 0.006, "lie": 0, "droop": 0.7}},
+        {"material": "sand", "pos": [5.6, -0.5, 0.4], "scale": [2.4, 0.55, 1.4], "mesh": {"type": "sphere", "radius": 1, "segments": 48}, "hair": {"material": "grass", "count": 22000, "length": 0.4, "width": 0.006, "lie": 0, "droop": 0.7, "seed": 2}},
+        {"material": "bark", "pos": [-5.4, -0.05, -0.9], "mesh": {"type": "tree", "kind": "pine", "height": 5.2, "seed": 3}},
+        {"material": "bark", "pos": [4.6, -0.1, -0.8], "mesh": {"type": "tree", "kind": "bush", "height": 1.5}},
+        {"material": "skin", "pos": [-3.1, 0, 0.2], "rot": [{"at": 0, "value": [0, 90, 0]}, {"at": 76, "value": [0, 90, 0]}, {"at": 100, "value": [0, 12, 0], "ease": "smooth"}],
+          "mesh": {"type": "figure", "top": "coat", "bottom": "jeans", "shoes": "boots", "hair": {"material": "hair", "count": 30000, "length": 0.09, "width": 0.0009, "lie": 0.8}},
+          "motion": {"type": "walk", "speed": [{"at": 0, "value": 1.2}, {"at": 62, "value": 1.2}, {"at": 84, "value": 0}], "smile": 0.7,
+            "look": [{"at": 78, "value": [6, 1.7, 0.2]}, {"at": 100, "value": [1.4, 1.5, 5.6]}],
+            "joints": {"RightArm": [{"at": 92, "value": [0, 0, 0]}, {"at": 106, "value": [0, 0, -105], "ease": "smooth"}], "RightForeArm": [{"at": 92, "value": [0, 0, 0]}, {"at": 106, "value": [0, 0, -50]}, {"at": 112, "value": [0, 0, -15]}, {"at": 118, "value": [0, 0, -50]}, {"at": 124, "value": [0, 0, -15]}, {"at": 130, "value": [0, 0, -50]}]}}}
+      ]
+    }
+  },
+  "clips": [{"id": "shore", "src": "shore", "duration": 144}]
+}

@@ -283,8 +283,11 @@ impl Tree {
     }
 }
 
+/// Triangle, place in it, chance and length of a hair.
+type Root = (u32, [f32; 3], [f32; 4], f32);
+
 /// Where hairs stand on a mesh, chosen once so they stay in place when the mesh moves.
-pub struct Hair { /** Triangle, place in it, chance and length of each hair. */ roots: Vec<(u32, [f32; 3], [f32; 4], f32)>, long: f32, wide: f32, curl: f32, droop: f32, lie: f32, joints: usize }
+pub struct Hair { roots: Vec<Root>, long: f32, wide: f32, curl: f32, droop: f32, lie: f32, joints: usize }
 
 /// What hair can't grow through: a center, half sizes and the way from the resting place.
 pub type Skull = (V3, V3, [V3; 3], V3);
@@ -310,10 +313,15 @@ impl Hair {
     pub fn shrink(&mut self, k: f32) { self.long *= k; self.wide *= k }
     pub fn tris(&self) -> usize { self.roots.len() * self.joints * 6 }
 
-    pub fn mesh(&self, m: &[Tri], down: V3, blow: &dyn Fn(V3) -> V3, skull: Option<&Skull>) -> Mesh {
+    pub fn mesh(&self, m: &[Tri], down: V3, blow: &(dyn Fn(V3) -> V3 + Sync), skull: Option<&Skull>) -> Mesh {
+        let parts: Vec<_> = self.roots.chunks(1000).collect();
+        crate::sim::many(&parts, |roots| self.strands(roots, m, down, blow, skull)).concat()
+    }
+
+    fn strands(&self, roots: &[Root], m: &[Tri], down: V3, blow: &dyn Fn(V3) -> V3, skull: Option<&Skull>) -> Mesh {
         let n = self.joints;
-        let mut out = Vec::with_capacity(self.roots.len() * n * 6);
-        for (i, w, r, l) in &self.roots {
+        let mut out = Vec::with_capacity(roots.len() * n * 6);
+        for (i, w, r, l) in roots {
             let t = &m[*i as usize];
             let mix = |v: &[V3; 3]| add(add(mul(v[0], w[0]), mul(v[1], w[1])), mul(v[2], w[2]));
             let (root, normal) = (mix(&t.p), unit(mix(&t.n)));

@@ -143,8 +143,8 @@ pub struct Geo { tris: Vec<Tri>, all: Box3, tree: OnceLock<Tree> }
 struct Tree { bvh: Bvh, edges: Vec<[V3; 3]> }
 
 impl Geo {
-    pub fn new(m: &[Tri]) -> Geo {
-        Geo { tris: m.to_vec(), all: m.iter().flat_map(|t| t.p).fold(EMPTY, |b, p| join(b, [p, p])), tree: OnceLock::new() }
+    pub fn new(tris: Vec<Tri>) -> Geo {
+        Geo { all: tris.iter().flat_map(|t| t.p).fold(EMPTY, |b, p| join(b, [p, p])), tris, tree: OnceLock::new() }
     }
     fn tree(&self) -> &Tree {
         self.tree.get_or_init(|| {
@@ -794,7 +794,7 @@ mod tests {
     use serde_json::json;
 
     fn ball(mat: Material, lights: Vec<(Light, bool)>, sky: V3) -> V3 {
-        let g = Geo::new(&mesh::build(&mut Reader::bare(), "", &json!({"type": "sphere", "radius": 1, "segments": 96})));
+        let g = Geo::new(mesh::build(&mut Reader::bare(), "", &json!({"type": "sphere", "radius": 1, "segments": 96})));
         let one = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let m = Moment {
             camera: Camera { eye: [0.0, 0.0, 5.0], right: one[0], up: one[1], ahead: [0.0, 0.0, -1.0], tan: 0.15, lens: 0.0, focus: 5.0 },

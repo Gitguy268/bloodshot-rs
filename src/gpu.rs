@@ -133,10 +133,16 @@ impl Gpu {
 
     pub fn model(&self, geos: &[&Geo], mats: &[Material]) -> Result<Model, String> {
         let _pool = Pool::new();
-        let (mut meshes, mut first, mut all) = (vec![], vec![], Vec::<f32>::new());
+        let (mut meshes, mut first, mut count) = (vec![], vec![], 0);
+        const ONE: usize = size_of::<crate::mesh::Tri>();
+        let tris = self.empty(geos.iter().map(|g| g.tris().len()).sum::<usize>() * ONE)?;
         for g in geos {
-            first.push((all.len() / 24) as u32);
-            for t in g.tris() { all.extend(t.p.iter().chain(&t.n).flatten().chain(t.uv.iter().flatten())) }
+            // What the build needs only once goes away before the next mesh.
+            let _pool = Pool::new();
+            first.push(count as u32);
+            // SAFETY: the buffer was made for the triangles of all meshes together.
+            unsafe { msg![*mut crate::mesh::Tri; tris.0, "contents"].add(count).copy_from_nonoverlapping(g.tris().as_ptr(), g.tris().len()) }
+            count += g.tris().len();
             if g.tris().is_empty() { meshes.push(Own(NIL)); continue }
             let points: Vec<[[f32; 3]; 3]> = g.tris().iter().map(|t| t.p).collect();
             let points = self.buffer(&points)?;
@@ -157,7 +163,7 @@ impl Gpu {
                 [at, l[0].w as u32, l[0].h as u32]
             }));
         }
-        Ok(Model { meshes, tris: self.buffer(&all)?, first, images: self.buffer(&px)?, image })
+        Ok(Model { meshes, tris, first, images: self.buffer(&px)?, image })
     }
 
     /// Sums of `spp` paths per pixel. `objects` in the world must refer to the model's meshes.
