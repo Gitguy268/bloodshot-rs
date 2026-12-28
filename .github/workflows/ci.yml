@@ -28,7 +28,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: ${{ matrix.ffmpeg }}
       - run: cargo test
       - run: cargo clippy --all-targets -- -D warnings
@@ -42,5 +42,5 @@ jobs:
   oldest-rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install 1.89 --profile minimal && cargo +1.89 check
