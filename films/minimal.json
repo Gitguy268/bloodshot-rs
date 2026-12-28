@@ -1,0 +1,13 @@
+{
+  "version": 1, "rate": 30, "size": [1920, 1080],
+  "media": {
+    "bg": {"type": "gradient", "from": "#10141C", "to": "#23364F", "angle": 60},
+    "title": {"type": "text", "text": "HELLO", "size": 260, "color": "#F4EFE6"}
+  },
+  "clips": [
+    {"id": "bg", "src": "bg", "track": 0, "at": 0, "duration": "3s"},
+    {"id": "title", "src": "title", "track": 1, "at": 0, "duration": "3s",
+     "opacity": [{"at": 0, "value": 0, "ease": "smooth"}, {"at": "0.4s", "value": 1}],
+     "transform": {"ty": [{"at": 0, "value": 60, "ease": "spring"}, {"at": "1s", "value": 0}]}}
+  ]
+}
