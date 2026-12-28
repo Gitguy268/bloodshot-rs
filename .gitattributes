@@ -1,0 +1,5 @@
+# The program reads src/schema.txt line by line, so Windows must not change the line endings.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ttf binary
