@@ -1,4 +1,4 @@
-use bloodshot_rs::{check, film, mesh, render};
+use bloodshot_rs::{check, film, mesh, render, three};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,6 +14,7 @@ const HELP: &str = "bloodshot-rs: films from one JSON file, made for AI agents
   --set path=value          change the film for one run: --set media.title.text=Hello
   --from t --to t           render a part
   --draft                   quick, noisy 3D and light compression
+  --cpu                     trace 3D on the CPU; Apple silicon uses the GPU otherwise
   --threads n               default: all cores
   -o path                   output file; default out/<film>...
 
@@ -50,6 +51,7 @@ fn parse(list: &[String]) -> Result<Args, String> {
             "--from" => a.from = Some(next()?),
             "--to" => a.to = Some(next()?),
             "--draft" => a.draft = true,
+            "--cpu" => three::CPU.store(true, std::sync::atomic::Ordering::Relaxed),
             "--threads" => a.threads = Some(next()?.parse().ok().filter(|n| (1..=256).contains(n)).ok_or("--threads takes 1..256")?),
             f if a.file.is_none() && (!f.starts_with('-') || Path::new(f).is_file()) => a.file = Some(f.into()),
             _ => return Err(format!("unknown option {k}; run bloodshot-rs help")),
@@ -132,7 +134,10 @@ fn main() -> ExitCode {
         "version" | "-V" | "--version" => println!("bloodshot-rs {}", env!("CARGO_PKG_VERSION")),
         "schema" => if let Err(e) = schema(args.get(1).map(String::as_str)) { return fail(json!({"ok": false, "error": e})) },
         "check" | "still" | "render" | "model" => match parse(&args[1..]).map_err(|e| json!({"ok": false, "error": e})).and_then(|a| run(cmd, &a)) {
-            Ok(v) => println!("{v}"),
+            Ok(mut v) => {
+                if let used @ 1.. = three::USED.load(std::sync::atomic::Ordering::Relaxed) { v["3d"] = json!(["cpu", "gpu", "gpu and cpu"][used as usize - 1]) }
+                println!("{v}");
+            }
             Err(v) => return fail(v),
         },
         _ => return fail(json!({"ok": false, "error": format!("unknown command \"{cmd}\"; use schema, check, still, render or model")})),

@@ -3,13 +3,19 @@ use crate::anim::Track;
 use crate::draw::Plane;
 use crate::film::{Props, Reader};
 use crate::mesh::{self, V3, add, cross, dot, len, mul, sub, unit};
-use crate::trace::{Camera, Geo, Light, Material, Moment, Place, World, agx, rows};
+use crate::trace::{Camera, Dot, Geo, Light, Material, Moment, Place, World, agx, rows};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 struct Object { mesh: usize, mat: usize, p: Props, scale: Track, name: String }
 
-pub struct Scene { camera: Props, lights: Vec<Props>, mats: Vec<Material>, objects: Vec<Object>, geos: Vec<Geo> }
+pub struct Scene { camera: Props, lights: Vec<Props>, mats: Vec<Material>, objects: Vec<Object>, geos: Vec<Geo>, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: std::sync::OnceLock<Option<crate::gpu::Model>> }
+
+/// Trace on the CPU even where a GPU could do it. One switch for the whole program, set by `--cpu`.
+pub static CPU: AtomicBool = AtomicBool::new(false);
+/// Which tracers drew something: 1 CPU, 2 GPU.
+pub static USED: AtomicU8 = AtomicU8::new(0);
 
 fn rgb(c: Option<[f32; 4]>) -> V3 { c.map_or([0.0; 3], |c| [c[0], c[1], c[2]]) }
 
@@ -65,7 +71,7 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
         objects.push(Object { mesh, mat, p: o, scale, name: v["material"].as_str().map_or(format!("part {i}"), |m| format!("{m} {i}")) });
     }
     if geos.iter().map(|g| g.tris().len()).sum::<usize>() > mesh::MAX_TRIS { r.bad(path, "more than 5 million triangles") }
-    Scene { camera, lights, mats, objects, geos }
+    Scene { camera, lights, mats, objects, geos, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: Default::default() }
 }
 
 fn camera(p: &Props, t: f64) -> Camera {
@@ -108,6 +114,17 @@ fn place(o: &Object, t: f64) -> Place {
 }
 
 impl Scene {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn on_gpu(&self, w: &World, size: [usize; 2], spp: usize) -> Option<Vec<Dot>> {
+        if CPU.load(Ordering::Relaxed) || w.objects.iter().all(|o| self.geos[o.0].tris().is_empty()) { return None }
+        let gpu = crate::gpu::get()?;
+        let say = |e: String| eprintln!("3D runs on the CPU: {e}");
+        let model = self.model.get_or_init(|| gpu.model(&self.geos, &self.mats).map_err(say).ok()).as_ref()?;
+        gpu.render(model, w, size, spp).map_err(say).ok()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    fn on_gpu(&self, _: &World, _: [usize; 2], _: usize) -> Option<Vec<Dot>> { None }
+
     pub fn is_static(&self, p: &Props) -> bool {
         p.is_static() && self.camera.is_static() && self.lights.iter().all(Props::is_static) && self.objects.iter().all(|o| o.p.is_static() && o.scale.is_static())
     }
@@ -145,12 +162,13 @@ pub fn render(s: &Scene, p: &Props, t: f64, open: f64, size: [usize; 2], threads
     }).collect();
     let int = |f: &str| p.n(f, 0.0) as usize;
     let w = World::new(s.geos.iter().collect(), s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32);
-    let mut out = if draft {
-        let k = (size[0].max(size[1]) as f64 / 480.0).max(1.0);
-        w.render((size[0] as f64 / k).round().max(1.0) as usize, (size[1] as f64 / k).round().max(1.0) as usize, int("spp").min(8), int("denoise").max(4), threads)
-    } else {
-        w.render(size[0], size[1], int("spp"), int("denoise"), threads)
-    };
+    let (mut spp, mut denoise, mut k) = (int("spp"), int("denoise"), 1.0);
+    if draft { (spp, denoise, k) = (spp.min(8), denoise.max(4), (size[0].max(size[1]) as f64 / 480.0).max(1.0)) }
+    let [x, y] = size.map(|v| (v as f64 / k).round().max(1.0) as usize);
+    let dots = s.on_gpu(&w, [x, y], spp);
+    USED.fetch_or(if dots.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+    let dots = dots.unwrap_or_else(|| w.render(x, y, spp, threads));
+    let mut out = w.finish(dots, x, y, spp, denoise, threads);
     let gain = p.f("exposure", t).exp2();
     let film = p.s("tonemap") == "agx";
     for c in &mut out.v {

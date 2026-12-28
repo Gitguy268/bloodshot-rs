@@ -7,6 +7,8 @@ pub mod draw;
 pub mod film;
 pub mod fx;
 pub mod media;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod gpu;
 pub mod mesh;
 pub mod render;
 pub mod text;

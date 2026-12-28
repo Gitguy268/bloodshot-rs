@@ -67,6 +67,45 @@ fn frames_do_not_depend_on_order_or_threads() {
     assert_ne!(d.read("one/a-00013.png"), d.read("one/a-00014.png"));
 }
 
+fn pixels(b: Vec<u8>) -> Vec<u8> {
+    let mut r = png::Decoder::new(std::io::Cursor::new(b)).read_info().unwrap();
+    let mut b = vec![0; r.output_buffer_size().unwrap()];
+    r.next_frame(&mut b).unwrap();
+    b
+}
+fn difference(a: &[u8], b: &[u8]) -> f64 { a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64 }
+
+/// Every material, light and pattern on both tracers. Without a usable GPU both runs use the CPU.
+#[test]
+fn the_gpu_draws_what_the_cpu_draws() {
+    let d = Dir::new("gpu");
+    let chart = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pictures/chart.png");
+    let turn = |a: Value, b: Value| json!([{"at": 0, "value": a}, {"at": 4, "value": b}]);
+    let ball = |m: &str, x: f64, z: f64| json!({"material": m, "pos": [x, 0, z], "mesh": {"type": "sphere", "segments": 32}});
+    d.put("f.json", json!({"version": 1, "rate": 30, "size": [320, 180], "shutter_deg": 360, "media": {"s": {
+        "type": "scene3d", "spp": 200, "denoise": 0, "sky": "#304060", "sky_top": "#90A0C0", "sky_gain": 0.4, "sky_visible": true,
+        "camera": {"eye": [0.4, 2.2, 5], "aperture": 0.03, "roll": 3},
+        "lights": [{"type": "area", "pos": [-3, 4, 2], "power": 12, "visible": true}, {"type": "sphere", "pos": [2.6, 2.2, -1], "size": [0.25, 1], "power": 40, "visible": true}, {"type": "sun", "pos": [2, 5, 4], "power": 0.8, "angle": 2}],
+        "materials": {
+            "checker": {"color2": "#A02010", "pattern": "checker", "pattern_scale": 0.2}, "noise": {"color2": "#2040C0", "pattern": "noise", "bump": 0.5, "clearcoat": 0.8},
+            "stripes": {"color2": "#402010", "pattern": "stripes", "pattern_scale": 0.2}, "photo": {"pattern": "image", "image": chart},
+            "glass": {"color": "#C0F0D0", "transmission": 1, "roughness": 0}, "frosted": {"transmission": 1, "roughness": 0.3},
+            "gold": {"color": "#E0A030", "metallic": 1, "roughness": 0.2}, "lamp": {"emission": "#FF8040", "emission_gain": 3}
+        },
+        "objects": [
+            {"pos": [0, -0.5, 0], "mesh": {"type": "plane", "size": [12, 1, 12]}},
+            {"material": "checker", "pos": turn(json!([-2.5, 0, 0]), json!([-1.7, 0.4, 0])), "rot": turn(json!([0, 0, 0]), json!([90, 60, 0])), "scale": [-0.7, 0.8, 0.9], "mesh": {"type": "box"}},
+            ball("noise", -1.0, 0.0), ball("stripes", 0.2, 0.0), ball("photo", 1.4, 0.0), ball("glass", -1.6, 1.3), ball("frosted", -0.4, 1.3), ball("gold", 0.8, 1.3), ball("lamp", 2.0, 1.3)
+        ]}}, "clips": [{"id": "a", "src": "s", "duration": 5}]}).to_string());
+    let one = d.good(&["still", "f.json", "--at", "2", "-o", "gpu.png"]);
+    let two = d.good(&["still", "f.json", "--at", "2", "--cpu", "-o", "cpu.png"]);
+    assert_eq!(two["3d"], "cpu");
+    if std::env::var_os("NEED_GPU").is_some() { assert_eq!(one["3d"], "gpu") }
+    let off = difference(&pixels(d.read("gpu.png")), &pixels(d.read("cpu.png")));
+    println!("{} against cpu: mean difference {off:.4}", one["3d"]);
+    assert!(off < 0.05, "{off}");
+}
+
 #[test]
 fn bad_films_get_an_answer() {
     let d = Dir::new("bad");
@@ -178,11 +217,7 @@ fn films_go_out_and_come_back_in() {
     d.put("cut.json", film(json!({"v": "a.mov"}), json!([{"id": "v", "src": "v", "duration": 40, "speed": "1/2"}])));
     let a = d.good(&["still", "cut.json", "--at", "20,2", "-o", "x.png"]);
     assert_eq!(a["pictures"].as_array().unwrap().len(), 2);
-    let near = |a: &str, b: &str| {
-        let get = |n: &str| { let mut r = png::Decoder::new(std::io::Cursor::new(d.read(n))).read_info().unwrap(); let mut b = vec![0; r.output_buffer_size().unwrap()]; r.next_frame(&mut b).unwrap(); b };
-        let (a, b) = (get(a), get(b));
-        a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64
-    };
+    let near = |a: &str, b: &str| difference(&pixels(d.read(a)), &pixels(d.read(b)));
     d.good(&["still", "f.json", "--at", "10", "-o", "y.png"]);
     assert!(near("x-f20.png", "y.png") < 1.5, "{}", near("x-f20.png", "y.png"));
     assert!(std::fs::read_dir(&d.0).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().starts_with(".bloodshot")));

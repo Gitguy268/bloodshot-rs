@@ -1,4 +1,4 @@
-//! CPU path tracer: next-event estimation with MIS, GGX metal, glass and clearcoat, and a guided blur for noise.
+//! Path tracer for the CPU, and the noise filter for both. trace.metal is the same tracer for Apple GPUs: next-event estimation with MIS, GGX metal, glass and clearcoat, and a guided blur for noise.
 use crate::draw::{Plane, Px};
 use crate::fx::fbm;
 use crate::mesh::{Tri, V3, add, cross, dot, len, lerp, mul, sub, unit};
@@ -148,7 +148,7 @@ impl Geo {
 }
 
 /// Rows of a 3x3 matrix and a shift, with the inverse.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Place { pub m: [V3; 3], pub at: V3, pub inv: [V3; 3] }
 pub fn rows(m: &[V3; 3], v: V3) -> V3 { [dot(m[0], v), dot(m[1], v), dot(m[2], v)] }
 fn cols(m: &[V3; 3], v: V3) -> V3 { add(add(mul(m[0], v[0]), mul(m[1], v[1])), mul(m[2], v[2])) }
@@ -174,7 +174,7 @@ pub struct Moment { pub camera: Camera, pub places: Vec<Place>, pub lights: Vec<
 
 pub struct World<'a> {
     pub geos: Vec<&'a Geo>, pub mats: Vec<Material>, pub objects: Vec<(usize, usize)>, pub moments: Vec<Moment>,
-    pub sky_visible: bool, pub bounces: usize, pub clamp: f32, pub seed: u32, tree: Option<Bvh>, glass: bool,
+    pub sky_visible: bool, pub bounces: usize, pub clamp: f32, pub seed: u32, tree: Option<Bvh>, pub glass: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -192,10 +192,10 @@ impl Dice {
     fn two(&mut self) -> [f32; 2] {
         self.dim += 1;
         let s = hash(self.seed ^ self.dim.wrapping_mul(0x9e3779b1));
-        let mut i = scramble(self.i, s);
+        let i = scramble(self.i, s);
         let x = i.reverse_bits();
-        let (mut y, mut v) = (0u32, 1u32 << 31);
-        while i != 0 { if i & 1 != 0 { y ^= v } i >>= 1; v ^= v >> 1 }
+        // The second Sobol dimension is a polynomial shift by one, done here in halves.
+        let y = [(16, 0xffff), (8, 0x00ff00ff), (4, 0x0f0f0f0f), (2, 0x33333333), (1, 0x55555555u32)].iter().fold(i, |i, (n, k)| i ^ (i >> n & k)).reverse_bits();
         let f = |x: u32| (x >> 8) as f32 / 16777216.0;
         [f(scramble(x, hash(s ^ 1))), f(scramble(y, hash(s ^ 2)))]
     }
@@ -231,9 +231,9 @@ fn fresnel(c: f32, eta: f32) -> f32 {
 
 const LUT: usize = 24;
 /// Energy of the specular lobe by angle and roughness, split into the parts with and without F0.
-fn energy(c: f32, rough: f32) -> [f32; 2] {
+pub fn lut() -> &'static [[f32; 2]] {
     static T: OnceLock<Vec<[f32; 2]>> = OnceLock::new();
-    let t = T.get_or_init(|| (0..LUT * LUT).map(|i| {
+    T.get_or_init(|| (0..LUT * LUT).map(|i| {
         let c = ((i % LUT) as f32 / (LUT - 1) as f32).max(0.02);
         let a = alpha((i / LUT) as f32 / (LUT - 1) as f32);
         let o = [(1.0 - c * c).sqrt(), 0.0, c];
@@ -249,7 +249,10 @@ fn energy(c: f32, rough: f32) -> [f32; 2] {
             sum = [sum[0] + g * (1.0 - f) / 256.0, sum[1] + g * f / 256.0];
         }
         sum
-    }).collect());
+    }).collect())
+}
+fn energy(c: f32, rough: f32) -> [f32; 2] {
+    let t = lut();
     let (x, y) = (c.clamp(0.0, 1.0) * (LUT - 1) as f32, rough.clamp(0.0, 1.0) * (LUT - 1) as f32);
     let (i, j) = ((x as usize).min(LUT - 2), (y as usize).min(LUT - 2));
     let (f, g) = (x - i as f32, y - j as f32);
@@ -367,6 +370,11 @@ impl Light {
     }
     fn radiance(&self) -> V3 { match self { Light::Area(.., e) | Light::Sphere(.., e) | Light::Sun(.., e) => *e } }
 }
+
+/// Sums over the paths of one pixel: light, coverage, the first hit's color, normal and position, and two moments of the brightness.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Dot { c: V3, a: f32, albedo: V3, n: V3, p: V3, m1: f32, m2: f32 }
 
 impl<'a> World<'a> {
     pub fn new(geos: Vec<&'a Geo>, mats: Vec<Material>, objects: Vec<(usize, usize)>, moments: Vec<Moment>, sky_visible: bool, bounces: usize, clamp: f32, seed: u32) -> Self {
@@ -563,15 +571,13 @@ impl<'a> World<'a> {
         (sum, solid, guide.0, guide.1, guide.2)
     }
 
-    /// Linear radiance with coverage, before exposure and tone mapping.
-    pub fn render(&self, w: usize, h: usize, spp: usize, denoise: usize, threads: usize) -> Plane {
-        struct Dot { c: V3, a: f32, albedo: V3, n: V3, p: V3, var: f32 }
+    /// Sums of `spp` paths per pixel.
+    pub fn render(&self, w: usize, h: usize, spp: usize, threads: usize) -> Vec<Dot> {
         let next = AtomicUsize::new(0);
         let row = |y: usize| -> Vec<Dot> {
             (0..w).map(|x| {
                 let seed = hash(hash(self.seed ^ x as u32).wrapping_add(y as u32).wrapping_mul(0x9e3779b1));
-                let mut s = Dot { c: [0.0; 3], a: 0.0, albedo: [0.0; 3], n: [0.0; 3], p: [0.0; 3], var: 0.0 };
-                let (mut m1, mut m2) = (0.0, 0.0);
+                let mut s = Dot::default();
                 for i in 0..spp {
                     let mut dice = Dice { i: i as u32, seed, dim: 0 };
                     let (j, l, t) = (dice.two(), dice.two(), dice.two());
@@ -586,16 +592,13 @@ impl<'a> World<'a> {
                     let shift = add(mul(c.right, r * cs), mul(c.up, r * sn));
                     let (rgb, a, al, n, p) = self.path(m, add(c.eye, shift), unit(sub(mul(ray, c.focus), shift)), &mut dice);
                     let l = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                    (m1, m2) = (m1 + l, m2 + l * l);
-                    let k = 1.0 / spp as f32;
-                    s.c = add(s.c, mul(rgb, k));
-                    s.a += a * k;
-                    s.albedo = add(s.albedo, mul(al, k));
-                    s.n = add(s.n, mul(n, k));
-                    s.p = add(s.p, mul(p, k));
+                    (s.m1, s.m2) = (s.m1 + l, s.m2 + l * l);
+                    s.c = add(s.c, rgb);
+                    s.a += a;
+                    s.albedo = add(s.albedo, al);
+                    s.n = add(s.n, n);
+                    s.p = add(s.p, p);
                 }
-                let n = spp as f32;
-                s.var = ((m2 / n - (m1 / n).powi(2)) / (n - 1.0).max(1.0)).max(if spp == 1 { m2 } else { 0.0 });
                 s
             }).collect()
         };
@@ -607,12 +610,21 @@ impl<'a> World<'a> {
             v
         });
         all.sort_by_key(|r| r.0);
-        let dots: Vec<Dot> = all.into_iter().flat_map(|r| r.1).collect();
+        all.into_iter().flat_map(|r| r.1).collect()
+    }
+
+    /// Linear radiance with coverage, before exposure and tone mapping.
+    pub fn finish(&self, mut dots: Vec<Dot>, w: usize, h: usize, spp: usize, denoise: usize, threads: usize) -> Plane {
+        let n = spp as f32;
+        for s in &mut dots {
+            let var = ((s.m2 / n - (s.m1 / n).powi(2)) / (n - 1.0).max(1.0)).max(if spp == 1 { s.m2 } else { 0.0 });
+            *s = Dot { c: mul(s.c, 1.0 / n), a: s.a / n, albedo: mul(s.albedo, 1.0 / n), n: mul(s.n, 1.0 / n), p: mul(s.p, 1.0 / n), m1: 0.0, m2: var };
+        }
         // The guided blur works on light without surface color, so textures stay sharp.
         let base: Vec<V3> = dots.iter().map(|d| d.albedo.map(|v| v.max(0.02))).collect();
         let mut c: Vec<[f32; 4]> = dots.iter().zip(&base).map(|(d, b)| {
             let l = (0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2]).max(0.02);
-            [d.c[0] / b[0], d.c[1] / b[1], d.c[2] / b[2], d.var / (l * l)]
+            [d.c[0] / b[0], d.c[1] / b[1], d.c[2] / b[2], d.m2 / (l * l)]
         }).collect();
         let lum = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         for pass in 0..denoise {
@@ -685,7 +697,7 @@ mod tests {
             places: vec![Place { m: one, at: [0.0; 3], inv: one }], lights, sky, sky_top: sky,
         };
         let w = World::new(vec![&g], vec![mat], vec![(0, 0)], vec![m], true, 24, 0.0, 1);
-        let p = w.render(24, 24, 64, 0, 4);
+        let p = w.finish(w.render(24, 24, 64, 4), 24, 24, 64, 0, 4);
         let s = p.v.iter().fold([0.0; 3], |a, c| add(a, [c[0], c[1], c[2]]));
         mul(s, 1.0 / p.v.len() as f32)
     }

@@ -14,7 +14,7 @@ A small film studio for AI agents: one JSON file in, checked stills and a finish
 
 </div>
 
-bloodshot-rs is my Rust rewrite of parts of [Bloodshot](https://github.com/anomalyco/bloodshot) by Anomaly, for coding agents such as Claude Code and Codex. It does 2D motion graphics, sound and path-traced 3D in one binary of 1.2 MB. A film is data, so nothing is compiled for each film. It is not affiliated with Anomaly.
+bloodshot-rs is my Rust rewrite of parts of [Bloodshot](https://github.com/anomalyco/bloodshot) by Anomaly, for coding agents such as Claude Code and Codex. It does 2D motion graphics, sound and path-traced 3D in one binary of 1.3 MB. A film is data, so nothing is compiled for each film. It is not affiliated with Anomaly.
 
 ## Install
 
@@ -39,7 +39,7 @@ bloodshot-rs render film.json -o film.mp4             # or .mov .gif .wav, or nu
 bloodshot-rs model film.json -o scene.glb             # the 3D objects as a file
 ```
 
-Except for `schema`, every command prints one line of JSON. Add `--set media.title.text=Hello` to try a value without editing the file, or `--draft` for quick 3D.
+Except for `schema`, every command prints one line of JSON. Add `--set media.title.text=Hello` to try a value without editing the file, or `--draft` for quick 3D. On Apple silicon the GPU traces the 3D; `--cpu` turns that off.
 
 `check` renders a set of frames in memory and reports text that leaves the frame or overlaps, low contrast, missing letters, jumps, flashes, and sound that misses its loudness.
 
@@ -78,7 +78,7 @@ The format is Bloodshot's project JSON, version 1, with two source types added: 
 <details>
 <summary>What it leaves out</summary>
 
-Bloodshot has a preview window, a live GPU renderer, physics, tracking, characters, hair, weather and bridges to Godot and Blender. None of that is here. 3D runs on the CPU, so long shots are slow. Text has kerning but no shaping, so Arabic, Hindi and similar scripts come out wrong, and `check` says so.
+Bloodshot has a preview window, a live GPU renderer, physics, tracking, characters, hair, weather and bridges to Godot and Blender. None of that is here. 3D uses the GPU on Apple silicon only. Linux and Windows trace on the CPU, so long shots are slow there. Text has kerning but no shaping, so Arabic, Hindi and similar scripts come out wrong, and `check` says so.
 
 </details>
 
@@ -88,12 +88,14 @@ Measured on an Apple M4 with 10 cores and FFmpeg 8.0.
 
 | What | Result |
 | --- | --- |
-| Program size, macOS | 1.2 MB |
+| Program size, macOS | 1.3 MB |
 | `copper-relay.json`, 2.5 s at 1080p60 with motion blur, to MP4 | 2.5 s |
 | `title.json`, 5 s at 1080p30 with motion blur and grain, to MP4 | 6.3 s |
-| `celadon.json`, one 720p frame with 64 samples | 13 s |
+| `celadon.json`, one 720p frame with 64 samples, GPU | 1.3 s |
+| The same frame with `--cpu` | 13 s |
+| `celadon.json`, all 48 frames to MP4, GPU | 46 s |
 | Peak memory for the 1080p films, FFmpeg included | about 0.9 GB |
-| Peak memory for the 3D frame | 0.24 GB |
+| Peak memory for the 3D film | 1.2 GB |
 
 I haven't compared the speed with Bloodshot.
 
@@ -105,11 +107,12 @@ I haven't compared the speed with Bloodshot.
 | Same frame every time | Alone, in reverse order, on 1 and on 10 threads: identical bytes on the same machine |
 | Loudness | Within 0.11 LU of FFmpeg's `ebur128` |
 | Light and energy | White objects vanish in white light, within 0.1% for six materials |
+| GPU against CPU | The same scene with nearly every material, light and pattern: 0.0003 of 255 brightness steps apart on average |
 | Bad files | Broken films, models, fonts, captions and pictures give an error. 36,000 random mutations caused no crash |
 
 The film with scaled text scores 0.94. Bloodshot enlarges finished letters and cuts them off at the frame edge; bloodshot-rs draws them sharp at their final size.
 
-Not tested: Intel Macs, Linux on ARM, and films longer than a minute. The 3D examples were compared with Bloodshot's recipes by eye only.
+Not tested: the GPU on anything but an M4, Intel Macs, Linux on ARM, and films longer than a minute. The 3D examples were compared with Bloodshot's recipes by eye only.
 
 ## Licence
 
