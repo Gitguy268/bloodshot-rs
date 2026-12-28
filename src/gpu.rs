@@ -131,7 +131,7 @@ impl Gpu {
         Ok(t)
     }
 
-    pub fn model(&self, geos: &[Geo], mats: &[Material]) -> Result<Model, String> {
+    pub fn model(&self, geos: &[&Geo], mats: &[Material]) -> Result<Model, String> {
         let _pool = Pool::new();
         let (mut meshes, mut first, mut all) = (vec![], vec![], Vec::<f32>::new());
         for g in geos {

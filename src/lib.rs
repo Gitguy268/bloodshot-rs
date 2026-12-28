@@ -2,6 +2,7 @@
 pub mod anim;
 pub mod audio;
 pub mod check;
+pub mod cloth;
 pub mod comp;
 pub mod draw;
 pub mod film;
@@ -11,6 +12,7 @@ pub mod media;
 pub mod gpu;
 pub mod mesh;
 pub mod render;
+pub mod sim;
 pub mod text;
 pub mod three;
 pub mod trace;

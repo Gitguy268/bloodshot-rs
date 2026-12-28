@@ -153,7 +153,8 @@ fn inside(q: P2, p: &[P2]) -> bool {
     (0..p.len()).filter(|i| { let (a, b) = (p[*i], p[(i + 1) % p.len()]); (a[1] > q[1]) != (b[1] > q[1]) && q[0] < (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]) + a[0] }).count() % 2 == 1
 }
 
-/// Ear clipping of a counter-clockwise outline whose holes run clockwise. Returns points and triangles.
+/// Ear clipping of a counter-clockwise outline whose holes run clockwise. Returns points and triangles, also the ones without area:
+/// they keep the edges matched for the next cut.
 fn triangulate(outer: &[P2], holes: &[&Vec<P2>]) -> (Vec<P2>, Vec<[usize; 3]>) {
     let mut p = outer.to_vec();
     let mut holes: Vec<&Vec<P2>> = holes.to_vec();
@@ -190,7 +191,7 @@ fn triangulate(outer: &[P2], holes: &[&Vec<P2>]) -> (Vec<P2>, Vec<[usize; 3]>) {
         });
         // After a full round without an ear, take the corner anyway: rounding made a sliver.
         if ear || t == 0.0 || stuck > n {
-            if t != 0.0 { out.push([a, b, c]) }
+            out.push([a, b, c]);
             ring.remove(i);
             stuck = 0;
         } else { i += 1; stuck += 1 }
@@ -199,15 +200,143 @@ fn triangulate(outer: &[P2], holes: &[&Vec<P2>]) -> (Vec<P2>, Vec<[usize; 3]>) {
     (p, out)
 }
 
-fn extrude(lines: Vec<Vec<P2>>, depth: f32, bevel: f32) -> Mesh {
+/// Cleans outlines, turns solid ones left and holes right, and counts how many others each lies in.
+fn nest(lines: Vec<Vec<P2>>) -> (Vec<Vec<P2>>, Vec<usize>) {
     let mut loops: Vec<Vec<P2>> = lines.into_iter().map(|mut l| {
         l.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
         while l.len() > 1 && { let (a, b) = (l[0], l[l.len() - 1]); (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 } { l.pop(); }
         l
     }).filter(|l| l.len() > 2 && area(l).abs() > 1e-12).collect();
     let level: Vec<usize> = (0..loops.len()).map(|i| (0..loops.len()).filter(|j| *j != i && inside(loops[i][0], &loops[*j])).count()).collect();
-    // Solid outlines turn left, holes turn right.
     for (l, n) in loops.iter_mut().zip(&level) { if (area(l) > 0.0) == (n % 2 == 1) { l.reverse() } }
+    (loops, level)
+}
+
+/// Triangles for every solid outline without its holes. `caps` are the outlines to fill, one for each loop.
+fn fill(loops: &[Vec<P2>], level: &[usize], caps: &[Vec<P2>]) -> Vec<(Vec<P2>, Vec<[usize; 3]>)> {
+    (0..loops.len()).filter(|i| level[*i].is_multiple_of(2)).map(|i| {
+        let holes: Vec<&Vec<P2>> = (0..loops.len()).filter(|j| level[*j] == level[i] + 1 && inside(loops[*j][0], &loops[i])).map(|j| &caps[j]).collect();
+        triangulate(&caps[i], &holes)
+    }).collect()
+}
+
+/// Keeps the part of a closed mesh where `n . p <= d`. `skin` is the old surface, `cut` the faces made by cutting.
+fn clip(skin: &mut Mesh, cut: &mut Mesh, n: V3, d: f32) {
+    let bits = |p: V3| p.map(|v| (v + 0.0).to_bits());
+    let mut open: Vec<[V3; 2]> = vec![];
+    for m in [&mut *skin, &mut *cut] {
+        let mut out = Vec::with_capacity(m.len());
+        for t in m.iter() {
+            let s = t.p.map(|p| dot(n, p) - d);
+            let kept = s.iter().filter(|s| **s <= 0.0).count();
+            if kept == 3 { out.push(*t) }
+            if kept == 0 || kept == 3 { continue }
+            // Corner `a` is alone on its side; the plane crosses the edges to `b` and `c`.
+            let a = (0..3).find(|i| (s[*i] <= 0.0) == (kept == 1)).unwrap_or(0);
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+            // Both triangles at an edge must find the very same point, so the edge always runs one way.
+            let cross_at = |i: usize, j: usize| {
+                let (i, j) = if t.p[i] < t.p[j] { (i, j) } else { (j, i) };
+                let k = s[i] / (s[i] - s[j]);
+                (lerp(t.p[i], t.p[j], k), lerp(t.n[i], t.n[j], k), std::array::from_fn(|u| t.uv[i][u] + (t.uv[j][u] - t.uv[i][u]) * k))
+            };
+            let (x, y) = (cross_at(a, b), cross_at(a, c));
+            let own = |i: usize| (t.p[i], t.n[i], t.uv[i]);
+            let mut add = |q: [(V3, V3, [f32; 2]); 3]| if q[0].0 != q[1].0 && q[1].0 != q[2].0 && q[2].0 != q[0].0 { out.push(Tri { p: q.map(|q| q.0), n: q.map(|q| q.1), uv: q.map(|q| q.2) }) };
+            if kept == 1 { add([own(a), x, y]) } else { add([x, own(b), own(c)]); add([x, own(c), y]) }
+            if x.0 != y.0 { open.push(if kept == 1 { [y.0, x.0] } else { [x.0, y.0] }) }
+        }
+        *m = out;
+    }
+    // Join the cut edges into outlines and fill them.
+    let u = unit(cross(if n[0].abs() > 0.8 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }, n));
+    let v = cross(n, u);
+    let mut from: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+    for (i, e) in open.iter().enumerate() { from.entry(bits(e[0])).or_default().push(i) }
+    let mut used = vec![false; open.len()];
+    let (mut lines, mut back) = (vec![], HashMap::new());
+    for i in 0..open.len() {
+        if used[i] { continue }
+        let (mut line, mut at) = (vec![], i);
+        loop {
+            used[at] = true;
+            let p = open[at][0];
+            let q: P2 = [dot(u, p) as f64, dot(v, p) as f64];
+            back.insert(q.map(f64::to_bits), p);
+            line.push(q);
+            let Some(next) = from.get(&bits(open[at][1])).and_then(|l| l.iter().copied().find(|j| !used[*j])) else { break };
+            at = next;
+        }
+        lines.push(line);
+    }
+    let (loops, level) = nest(lines);
+    for (p, t) in fill(&loops, &level, &loops) {
+        for t in t { cut.push(Tri { p: t.map(|i| back[&p[i].map(f64::to_bits)]), n: [n; 3], uv: t.map(|i| p[i].map(|v| v as f32)) }) }
+    }
+}
+
+/// Splits parts that don't touch.
+fn islands(skin: Mesh, cut: Mesh) -> Vec<[Mesh; 2]> {
+    fn root(up: &mut [usize], mut i: usize) -> usize { while up[i] != i { up[i] = up[up[i]]; i = up[i] } i }
+    let mut up: Vec<usize> = (0..skin.len() + cut.len()).collect();
+    let mut at: HashMap<[i64; 3], usize> = HashMap::new();
+    for (i, t) in skin.iter().chain(&cut).enumerate() {
+        for p in t.p {
+            let j = *at.entry(p.map(|v| (v as f64 * 1e5).round() as i64)).or_insert(i);
+            let (a, b) = (root(&mut up, i), root(&mut up, j));
+            up[a.max(b)] = a.min(b);
+        }
+    }
+    let mut out: Vec<(usize, [Mesh; 2])> = vec![];
+    for i in 0..up.len() {
+        let r = root(&mut up, i);
+        let k = out.iter().position(|o| o.0 == r).unwrap_or_else(|| { out.push((r, Default::default())); out.len() - 1 });
+        if i < skin.len() { out[k].1[0].push(skin[i]) } else { out[k].1[1].push(cut[i - skin.len()]) }
+    }
+    out.into_iter().map(|o| o.1).collect()
+}
+
+/// Breaks a closed mesh into the cells around `sites`. Every piece is [old surface, broken faces].
+pub fn shatter(m: &Mesh, sites: &[V3]) -> Vec<[Mesh; 2]> {
+    let mut out = vec![];
+    for (i, s) in sites.iter().enumerate() {
+        let mut near: Vec<(f32, V3)> = sites.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, q)| (len(sub(*q, *s)), *q)).filter(|q| q.0 > 1e-6).collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut skin, mut cut) = (m.clone(), vec![]);
+        for (l, q) in near {
+            // Cells farther than this can't reach what is left.
+            if l / 2.0 > skin.iter().chain(&cut).flat_map(|t| t.p).map(|p| len(sub(p, *s))).fold(0.0, f32::max) { break }
+            let n = unit(sub(q, *s));
+            clip(&mut skin, &mut cut, n, dot(n, lerp(*s, q, 0.5)));
+        }
+        out.extend(islands(skin, cut));
+    }
+    out
+}
+
+/// The solid under a plane, for collisions.
+pub fn slab(half: V3) -> Mesh { rounded_box(mul(half, 2.0), 0.0).into_iter().map(|mut t| { t.p = t.p.map(|p| [p[0], p[1] - half[1], p[2]]); t }).collect() }
+
+/// Volume, center of mass and the moments `sum of x_i x_j` around it, for density 1.
+pub fn solid(m: &[Tri]) -> (f32, V3, [V3; 3]) {
+    let (mut v, mut c, mut s) = (0f64, [0f64; 3], [[0f64; 3]; 3]);
+    for t in m {
+        let p = t.p.map(|p| p.map(f64::from));
+        let d = p[0][0] * (p[1][1] * p[2][2] - p[1][2] * p[2][1]) - p[0][1] * (p[1][0] * p[2][2] - p[1][2] * p[2][0]) + p[0][2] * (p[1][0] * p[2][1] - p[1][1] * p[2][0]);
+        let sum: [f64; 3] = std::array::from_fn(|i| p[0][i] + p[1][i] + p[2][i]);
+        v += d / 6.0;
+        for i in 0..3 {
+            c[i] += d / 24.0 * sum[i];
+            for j in 0..3 { s[i][j] += d / 120.0 * (sum[i] * sum[j] + p.iter().map(|p| p[i] * p[j]).sum::<f64>()) }
+        }
+    }
+    if v <= 1e-12 { return (0.0, [0.0; 3], [[0.0; 3]; 3]) }
+    let c = c.map(|c| c / v);
+    (v as f32, c.map(|c| c as f32), std::array::from_fn(|i| std::array::from_fn(|j| (s[i][j] - v * c[i] * c[j]) as f32)))
+}
+
+fn extrude(lines: Vec<Vec<P2>>, depth: f32, bevel: f32) -> Mesh {
+    let (loops, level) = nest(lines);
     let bevel = bevel.min(depth / 2.0);
     let inset = |l: &[P2], d: f64| -> Vec<P2> {
         let n = l.len();
@@ -228,10 +357,9 @@ fn extrude(lines: Vec<Vec<P2>>, depth: f32, bevel: f32) -> Mesh {
     let mut out = vec![];
     let z3 = |p: P2, z: f32| [p[0] as f32, p[1] as f32, z];
     let map = |p: P2| [p[0] as f32, p[1] as f32];
-    for i in (0..loops.len()).filter(|i| level[*i].is_multiple_of(2)) {
-        let holes: Vec<&Vec<P2>> = (0..loops.len()).filter(|j| level[*j] == level[i] + 1 && inside(loops[*j][0], &loops[i])).map(|j| &caps[j]).collect();
-        let (p, t) = triangulate(&caps[i], &holes);
+    for (p, t) in fill(&loops, &level, &caps) {
         for [a, b, c] in t {
+            if turn(p[a], p[b], p[c]) == 0.0 { continue }
             let z = depth / 2.0;
             out.push(tri([z3(p[a], z), z3(p[b], z), z3(p[c], z)], [map(p[a]), map(p[b]), map(p[c])]));
             out.push(tri([z3(p[a], -z), z3(p[c], -z), z3(p[b], -z)], [map(p[a]), map(p[c]), map(p[b])]));
@@ -626,6 +754,22 @@ mod tests {
             assert!((got - want).abs() / want < off, "{v}: volume {got}, expected {want}");
             assert!(closed(&m), "{v} is not closed");
         }
+    }
+
+    #[test]
+    fn broken_solids_stay_closed_and_keep_their_volume() {
+        for v in [json!({"type": "box", "size": [2, 1, 0.5]}), json!({"type": "torus", "radius": 1, "radius2": 0.3, "segments": 48}), json!({"type": "text", "text": "B8", "bevel": 0.02})] {
+            let m = make(v.clone());
+            let mut x = 7u32;
+            let mut dice = || { x = x.wrapping_mul(747796405).wrapping_add(2891336453); (x >> 8) as f32 / 16777216.0 };
+            let sites: Vec<V3> = (0..30).map(|_| [dice() * 2.6 - 1.3, dice() * 2.0 - 1.0, dice() * 0.6 - 0.3]).collect();
+            let parts: Vec<Mesh> = shatter(&m, &sites).into_iter().map(|[a, b]| [a, b].concat()).collect();
+            assert!(parts.len() > 10 && parts.iter().all(|p| closed(p) && volume(p) > 0.0), "{v}");
+            let sum: f32 = parts.iter().map(volume).sum();
+            assert!((sum / volume(&m) - 1.0).abs() < 1e-3, "{v}: {sum}");
+        }
+        let (v, c, s) = solid(&make(json!({"type": "box", "size": [2, 1, 0.5]})));
+        assert!((v - 1.0).abs() < 1e-5 && len(c) < 1e-5 && (s[0][0] - 4.0 / 12.0).abs() < 1e-4 && s[0][1].abs() < 1e-5);
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn still(f: &film::Film, a: &Args, stem: &str, threads: usize) -> Result<Value, 
 fn model(f: &film::Film, a: &Args, stem: &str) -> Result<Value, String> {
     let t = a.at.first().map_or(Ok(0.0), |t| film::Reader::film_time(f, t))?;
     let mut parts = vec![];
-    for c in f.clips.iter().filter(|c| c.live(t)) { if let film::Body::Scene(s) = &f.media[c.src].body { parts.extend(s.parts(c.source(t))) } }
+    for c in f.clips.iter().filter(|c| c.live(t)) { let m = &f.media[c.src]; if let film::Body::Scene(s) = &m.body { parts.extend(s.parts(&m.p, c.source(t))) } }
     if parts.is_empty() { return Err("no scene3d clip is on screen at that time".into()) }
     let out = a.out.clone().unwrap_or_else(|| PathBuf::from("out").join(format!("{stem}.glb")));
     if out.extension().is_none_or(|e| e != "glb") { return Err("the output must end in .glb".into()) }

@@ -5,12 +5,43 @@ use crate::film::{Props, Reader};
 use crate::mesh::{self, V3, add, cross, dot, len, mul, sub, unit};
 use crate::trace::{Camera, Dot, Geo, Light, Material, Moment, Place, World, agx, rows};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use crate::cloth::{self, Cloth};
+use crate::sim::{self, Field, Group, Keys, Piece, Pose, Run, Sim};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-struct Object { mesh: usize, mat: usize, p: Props, scale: Track, name: String }
+struct Object { mesh: usize, mat: usize, p: Arc<Props>, scale: Track, name: String, /** Its place in the simulation. */ piece: Option<usize> }
 
-pub struct Scene { camera: Props, lights: Vec<Props>, mats: Vec<Material>, objects: Vec<Object>, geos: Vec<Geo>, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: std::sync::OnceLock<Option<crate::gpu::Model>> }
+/// A simulation, the objects behind its groups, and what has been computed so far.
+struct Physics { sim: Sim, keys: Vec<Arc<Props>>, fps: f64, run: Mutex<Run> }
+
+impl Physics {
+    /// Hands `f` the run, ready up to source frame `t`, and `t` in seconds.
+    fn with<R>(&self, p: &Props, t: f64, f: impl FnOnce(&Run, f64) -> R) -> R {
+        let t = (t / self.fps).max(0.0);
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        self.sim.until(&mut run, t, &Keys { pose: &|i, t| { let p = &self.keys[i]; (p.v3("pos", t * self.fps), sim::quat(mesh::rotation(p.v3("rot", t * self.fps)))) }, wind: &|t| p.v3("wind", t * self.fps) });
+        f(&run, t)
+    }
+    /// Poses of all pieces.
+    fn at(&self, p: &Props, t: f64) -> Vec<Pose> {
+        self.with(p, t, |run, t| {
+            let k = t * sim::RATE as f64 / 2.0;
+            let (a, b) = (&run.log[k as usize], &run.log[(k as usize + 1).min(run.log.len() - 1)]);
+            a.iter().zip(b).map(|(a, b)| sim::mix(*a, *b, k.fract() as f32)).collect()
+        })
+    }
+    /// Meshes of everything soft, in world space.
+    fn soft(&self, p: &Props, t: f64) -> Vec<mesh::Mesh> {
+        self.with(p, t, |run, t| {
+            let k = t * sim::RATE as f64 / 4.0;
+            let (a, b) = (&run.points[k as usize], &run.points[(k as usize + 1).min(run.points.len() - 1)]);
+            self.sim.cloths.iter().enumerate().map(|(i, c)| c.mesh(&a[i].iter().zip(&b[i]).map(|(a, b)| mesh::lerp(*a, *b, k.fract() as f32)).collect::<Vec<_>>())).collect()
+        })
+    }
+}
+
+pub struct Scene { camera: Props, lights: Vec<Props>, mats: Vec<Material>, objects: Vec<Object>, geos: Vec<Geo>, /** Objects whose mesh changes every frame. */ soft: Vec<Object>, physics: Option<Physics>, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: std::sync::OnceLock<Option<crate::gpu::Model>> }
 
 /// Trace on the CPU even where a GPU could do it. One switch for the whole program, set by `--cpu`.
 pub static CPU: AtomicBool = AtomicBool::new(false);
@@ -50,28 +81,133 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
     mats.push(material(r, "", &json!({})));
     let raw = list("objects");
     if raw.is_empty() || raw.len() > 10000 { r.bad(&format!("{path}.objects"), "expected 1..10000 objects") }
-    let (mut geos, mut seen, mut objects) = (vec![], Vec::<Value>::new(), vec![]);
+    let (mut geos, mut seen, mut objects) = (vec![], Vec::<(Value, usize)>::new(), vec![]);
+    let (mut pieces, mut groups, mut anchored, mut keys) = (vec![], vec![], vec![], vec![]);
+    let (mut soft, mut cloths, mut points) = (Vec::<Object>::new(), vec![], 0);
     for (i, v) in raw.iter().take(10000).enumerate() {
         let at = format!("{path}.objects[{i}]");
         let o = r.props("object", &at, v);
         let shape = o.any("mesh").cloned().unwrap_or_default();
         // Equal meshes are built once.
-        let mesh = seen.iter().position(|s| *s == shape).unwrap_or_else(|| {
+        let mesh = seen.iter().find(|s| s.0 == shape).map(|s| s.1).unwrap_or_else(|| {
             geos.push(Geo::new(&mesh::build(r, &format!("{at}.mesh"), &shape)));
-            seen.push(shape);
-            seen.len() - 1
+            seen.push((shape.clone(), geos.len() - 1));
+            geos.len() - 1
         });
-        let mat = if o.get("material").is_none() { grey } else {
-            names.iter().position(|n| n == o.s("material")).unwrap_or_else(|| {
-                r.bad(&format!("{at}.material"), format!("unknown material \"{}\"{}", o.s("material"), crate::film::nearest(o.s("material"), names.iter().map(String::as_str))));
-                grey
-            })
-        };
+        let pick = |r: &mut Reader, at: String, id: &str| names.iter().position(|n| n == id).unwrap_or_else(|| {
+            r.bad(&at, format!("unknown material \"{id}\"{}", crate::film::nearest(id, names.iter().map(String::as_str))));
+            grey
+        });
+        let mat = if o.get("material").is_none() { grey } else { pick(r, format!("{at}.material"), o.s("material")) };
         let scale = r.scale(&format!("{at}.scale"), o.any("scale").unwrap_or(&json!(1)));
-        objects.push(Object { mesh, mat, p: o, scale, name: v["material"].as_str().map_or(format!("part {i}"), |m| format!("{m} {i}")) });
+        let name = v["material"].as_str().map_or(format!("part {i}"), |m| format!("{m} {i}"));
+        let o = Arc::new(o);
+        if let Some(raw) = o.any("cloth") {
+            let at = format!("{at}.cloth");
+            let c = r.props("cloth", &at, raw);
+            let shape = r.props("mesh", "", &shape);
+            let size: V3 = std::array::from_fn(|k| scale.at(0.0, k.min(scale.0[0].v.len() - 1)) as f32);
+            if o.any("physics").is_some() || !scale.is_static() || size.iter().any(|s| *s <= 0.0) { r.bad(&at, "can't be combined with physics, and needs a scale above 0 without keys"); continue }
+            let flat = shape.s("type") == "plane";
+            let cells = c.n("cells", 0.0);
+            let m = if flat { let d = shape.v3("size", 0.0); cloth::sheet(std::array::from_fn(|k| d[k] * size[k]), cells as usize) } else {
+                let mut m = geos[mesh].tris().to_vec();
+                for t in &mut m { t.p = t.p.map(|p| std::array::from_fn(|k| p[k] * size[k])) }
+                let [lo, hi] = sim::bounds(m.iter().flat_map(|t| t.p));
+                let edge = sub(hi, lo).iter().fold(0.0, |a: f32, b| a.max(*b)) / cells as f32;
+                if m.len() > cloth::MAX_POINTS * 2 { r.bad(&at, "the mesh is too fine for cloth; use fewer segments"); continue }
+                cloth::finer(&m, edge)
+            };
+            points += m.len() / 2;
+            if points > cloth::MAX_POINTS { r.bad(&at, format!("more than {} cloth points in one scene; use fewer cells", cloth::MAX_POINTS)); continue }
+            let [lo, hi] = sim::bounds(m.iter().flat_map(|t| t.p));
+            let reach = len(sub(hi, lo)) / cells as f32 * 0.4;
+            let mut pins: Vec<[Option<f32>; 3]> = vec![];
+            for v in c.any("pins").and_then(Value::as_array).into_iter().flatten() {
+                let point = v.as_array().filter(|a| a.len() == 3 && a.iter().all(Value::is_number)).map(|a| std::array::from_fn(|k| Some(a[k].as_f64().unwrap_or(0.0) as f32 * size[k])));
+                let mut side = [None; 3];
+                let text: Vec<char> = v.as_str().unwrap_or("").chars().collect();
+                let fine = !text.is_empty() && text.len().is_multiple_of(2) && text.chunks(2).all(|p| {
+                    let k = ['x', 'y', 'z'].iter().position(|a| *a == p[1]);
+                    k.is_some_and(|k| { side[k] = Some(if p[0] == '+' { hi[k] } else { lo[k] }); p[0] == '+' || p[0] == '-' })
+                });
+                match point.or(fine.then_some(side)) { Some(p) => pins.push(p), None => r.bad(&format!("{at}.pins"), "expected sides like \"-z\", corners like \"-x-z\" or points [x,y,z]") }
+            }
+            let fabric = cloth::FABRICS.iter().find(|f| f.0 == c.s("fabric")).map_or(&cloth::FABRICS[0].1, |f| &f.1);
+            let mut made = Cloth::new(&m, keys.len(), fabric, flat, |p| pins.iter().any(|q| len(std::array::from_fn(|k| q[k].map_or(0.0, |v| v - p[k]))) < reach));
+            made.pressure = c.f("pressure", 0.0);
+            if made.pressure > 0.0 && (flat || mesh::solid(&m).0 <= 0.0) { r.bad(&format!("{at}.pressure"), "needs a closed mesh") }
+            if let Some(t) = c.opt("release", 0.0) { made.release = (t / r.fps) as f32 }
+            keys.push(o.clone());
+            soft.push(Object { mesh: cloths.len(), mat, p: o, scale: Track::constant(vec![1.0]), name: format!("{name} cloth"), piece: None });
+            cloths.push(made);
+            continue;
+        }
+        let Some(raw) = o.any("physics") else { objects.push(Object { mesh, mat, p: o, scale, name, piece: None }); continue };
+        let at = format!("{at}.physics");
+        let ph = r.props("physics", &at, raw);
+        let size: V3 = std::array::from_fn(|k| scale.at(0.0, k.min(scale.0[0].v.len() - 1)) as f32);
+        if !scale.is_static() || size.iter().any(|s| *s <= 0.0) { r.bad(&at, "needs a scale above 0 without keys"); continue }
+        let mut solid: Vec<mesh::Tri> = geos[mesh].tris().to_vec();
+        for t in &mut solid {
+            t.p = t.p.map(|p| std::array::from_fn(|k| p[k] * size[k]));
+            t.n = t.n.map(|n| unit(std::array::from_fn(|k| n[k] / size[k])));
+        }
+        let shape = r.props("mesh", "", &shape);
+        let (dims, flat) = (shape.v3("size", 0.0), shape.s("type") == "plane");
+        let field = match shape.s("type") {
+            "sphere" if size[0] == size[1] && size[1] == size[2] => Some(Field::Ball([0.0; 3], shape.f("radius", 0.0) * size[0])),
+            "box" => Some(Field::Block([0.0; 3], std::array::from_fn(|k| dims[k] * size[k] / 2.0), (0..3).map(|k| shape.f("bevel", 0.0).min(dims[k] / 2.0) * size[k]).fold(f32::MAX, f32::min))),
+            "plane" => {
+                let half = [dims[0] * size[0] / 2.0, dims[0].max(dims[2]) * size[0].max(size[2]) / 8.0, dims[2] * size[2] / 2.0];
+                solid = mesh::slab(half);
+                Some(Field::Block([0.0, -half[1], 0.0], half, 0.0))
+            }
+            _ => None,
+        };
+        let fixed = ph.s("type") == "fixed";
+        if flat && !fixed { r.bad(&at, "a plane can only be fixed; use a thin box"); continue }
+        if mesh::solid(&solid).0 <= 0.0 { r.bad(&at, "the mesh has no closed volume; use a closed shape"); continue }
+        let br = ph.any("break").map(|v| r.props("break", &format!("{at}.break"), v));
+        let start = if raw.get("start").is_some() { ph.n("start", 0.0) } else { 0.0 };
+        let group = Group {
+            object: keys.len(), fixed, start: (start / r.fps) as f32, friction: ph.f("friction", 0.0), bounce: ph.f("bounce", 0.0), drag: ph.f("drag", 0.0),
+            velocity: ph.v3("velocity", 0.0), spin: ph.v3("spin", 0.0).map(f32::to_radians),
+            strength: br.as_ref().map(|b| b.f("strength", 0.0)), at: br.as_ref().and_then(|b| b.opt("at", 0.0)).map(|t| (t / r.fps) as f32), burst: br.as_ref().map_or(0.0, |b| b.f("burst", 0.0)),
+        };
+        keys.push(o.clone());
+        let (g, density) = (groups.len(), ph.f("density", 0.0));
+        groups.push(group);
+        let Some(br) = br.filter(|_| !flat) else {
+            objects.push(Object { mesh, mat, p: o, scale, name, piece: Some(pieces.len()) });
+            pieces.push(Piece::new(&solid, field, 40, 120, 1.0, density, g));
+            anchored.push(true);
+            continue;
+        };
+        let inner = if br.get("inside").is_none() { mat } else { pick(r, format!("{at}.break.inside"), br.s("inside")) };
+        let whole = Piece::new(&solid, field, 32, 1, 1.0, density, g);
+        let sites = sim::sites(&solid, &whole.field, br.n("pieces", 0.0) as usize, br.n("seed", 0.0) as u32, br.get("focus").map(|_| { let f = br.v3("focus", 0.0); std::array::from_fn(|k| f[k] * size[k]) }));
+        let parts = mesh::shatter(&solid, &sites);
+        if pieces.len() + parts.len() > sim::MAX_PIECES { r.bad(&at, format!("more than {} pieces in one scene", sim::MAX_PIECES)); continue }
+        let [lo, hi] = [whole.lo, whole.hi];
+        let made = sim::many(&parts, |[a, b]| Piece::new(&[&a[..], &b[..]].concat(), None, 14, 28, 0.96, density, g));
+        for (p, [skin, cut]) in made.into_iter().zip(parts) {
+            // Splinters without volume would only upset the solver.
+            if p.mass <= 0.0 { continue }
+            let slack = p.radius * 0.1;
+            let near = |k: usize, top: bool| if top { p.hi[k] > hi[k] - slack } else { p.lo[k] < lo[k] + slack };
+            anchored.push(match br.s("anchor") { "top" => near(1, true), "all" => true, "none" => false, "edges" => (0..3).filter(|k| hi[*k] - lo[*k] > len(sub(hi, lo)) * 0.2).any(|k| near(k, true) || near(k, false)), _ => near(1, false) });
+            for (m, mat, tag) in [(skin, mat, "shard"), (cut, inner, "break")] {
+                if m.is_empty() { continue }
+                geos.push(Geo::new(&m));
+                objects.push(Object { mesh: geos.len() - 1, mat, p: o.clone(), scale: Track::constant(vec![1.0]), name: format!("{name} {tag} {}", pieces.len()), piece: Some(pieces.len()) });
+            }
+            pieces.push(p);
+        }
     }
     if geos.iter().map(|g| g.tris().len()).sum::<usize>() > mesh::MAX_TRIS { r.bad(path, "more than 5 million triangles") }
-    Scene { camera, lights, mats, objects, geos, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: Default::default() }
+    let physics = (!pieces.is_empty() || !cloths.is_empty()).then(|| Physics { sim: Sim::new(pieces, groups, anchored, p.v3("gravity", 0.0), cloths, p.f("gust", 0.0)), keys, fps: r.fps, run: Mutex::default() });
+    Scene { camera, lights, mats, objects, geos, soft, physics, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: Default::default() }
 }
 
 fn camera(p: &Props, t: f64) -> Camera {
@@ -104,38 +240,47 @@ fn light(p: &Props, t: f64) -> (Light, bool) {
     (l, p.b("visible"))
 }
 
-fn place(o: &Object, t: f64) -> Place {
-    let r = mesh::rotation(o.p.v3("rot", t));
+fn place(o: &Object, t: f64, poses: &[Pose]) -> Place {
+    let (at, r) = o.piece.map_or_else(|| (o.p.v3("pos", t), mesh::rotation(o.p.v3("rot", t))), |i| (poses[i].0, sim::matrix(poses[i].1)));
     let n = o.scale.0[0].v.len();
     let s: V3 = std::array::from_fn(|i| { let v = o.scale.at(t, i.min(n - 1)) as f32; if v.abs() < 1e-6 { 1e-6 } else { v } });
     let m = r.map(|row| [row[0] * s[0], row[1] * s[1], row[2] * s[2]]);
     let inv = std::array::from_fn(|i| [r[0][i] / s[i], r[1][i] / s[i], r[2][i] / s[i]]);
-    Place { m, at: o.p.v3("pos", t), inv }
+    Place { m, at, inv }
 }
 
 impl Scene {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn on_gpu(&self, w: &World, size: [usize; 2], spp: usize) -> Option<Vec<Dot>> {
-        if CPU.load(Ordering::Relaxed) || w.objects.iter().all(|o| self.geos[o.0].tris().is_empty()) { return None }
+        if CPU.load(Ordering::Relaxed) || w.objects.iter().all(|o| w.geos[o.0].tris().is_empty()) { return None }
         let gpu = crate::gpu::get()?;
         let say = |e: String| eprintln!("3D runs on the CPU: {e}");
-        let model = self.model.get_or_init(|| gpu.model(&self.geos, &self.mats).map_err(say).ok()).as_ref()?;
+        // Soft meshes change every frame, so their model can't be kept.
+        let made;
+        let model = if self.soft.is_empty() { self.model.get_or_init(|| gpu.model(&w.geos, &self.mats).map_err(say).ok()).as_ref()? } else { made = gpu.model(&w.geos, &self.mats).map_err(say).ok()?; &made };
         gpu.render(model, w, size, spp).map_err(say).ok()
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     fn on_gpu(&self, _: &World, _: [usize; 2], _: usize) -> Option<Vec<Dot>> { None }
 
+    fn poses(&self, p: &Props, t: f64) -> Vec<Pose> { self.physics.as_ref().map_or(vec![], |f| f.at(p, t)) }
+
     pub fn is_static(&self, p: &Props) -> bool {
-        p.is_static() && self.camera.is_static() && self.lights.iter().all(Props::is_static) && self.objects.iter().all(|o| o.p.is_static() && o.scale.is_static())
+        self.physics.is_none() && p.is_static() && self.camera.is_static() && self.lights.iter().all(Props::is_static) && self.objects.iter().all(|o| o.p.is_static() && o.scale.is_static())
     }
     fn moves(&self, p: &Props, a: f64, b: f64) -> bool {
-        p.moves(a, b) || self.camera.moves(a, b) || self.lights.iter().any(|l| l.moves(a, b)) || self.objects.iter().any(|o| o.p.moves(a, b) || o.scale.moves(a, b))
+        self.physics.is_some() || p.moves(a, b) || self.camera.moves(a, b) || self.lights.iter().any(|l| l.moves(a, b)) || self.objects.iter().any(|o| o.p.moves(a, b) || o.scale.moves(a, b))
     }
 
     /// Every visible part in world space, for GLB export.
-    pub fn parts(&self, t: f64) -> Vec<(String, mesh::Mesh, [f32; 4], f32, f32)> {
+    pub fn parts(&self, p: &Props, t: f64) -> Vec<(String, mesh::Mesh, [f32; 4], f32, f32)> {
+        let poses = self.poses(p, t);
+        let soft = self.physics.as_ref().map_or(vec![], |f| f.soft(p, t)).into_iter().zip(&self.soft).filter(|o| o.1.p.b("visible")).map(|(m, o)| {
+            let c = &self.mats[o.mat];
+            (o.name.clone(), m, [c.color[0], c.color[1], c.color[2], 1.0], c.metal, c.rough)
+        });
         self.objects.iter().filter(|o| o.p.b("visible")).map(|o| {
-            let p = place(o, t);
+            let p = place(o, t, &poses);
             let flip = dot(p.m[0], cross(p.m[1], p.m[2])) < 0.0;
             let m = self.geos[o.mesh].tris().iter().map(|t| {
                 let mut t = *t;
@@ -146,7 +291,7 @@ impl Scene {
             }).collect();
             let c = &self.mats[o.mat];
             (o.name.clone(), m, [c.color[0], c.color[1], c.color[2], 1.0], c.metal, c.rough)
-        }).collect()
+        }).chain(soft).collect()
     }
 }
 
@@ -154,14 +299,20 @@ impl Scene {
 pub fn render(s: &Scene, p: &Props, t: f64, open: f64, size: [usize; 2], threads: usize, draft: bool) -> Plane {
     let n = if open > 0.0 && s.moves(p, t - open / 2.0, t + open / 2.0) { 16 } else { 1 };
     let shown: Vec<&Object> = s.objects.iter().filter(|o| o.p.b("visible")).collect();
+    // shortcut: soft things stand still while the shutter is open, one mesh for each moment when that shows.
+    let made: Vec<Geo> = s.physics.as_ref().filter(|_| !s.soft.is_empty()).map_or(vec![], |f| f.soft(p, t)).iter().map(|m| Geo::new(m)).collect();
+    let geos: Vec<&Geo> = s.geos.iter().chain(&made).collect();
+    let still = Place { m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at: [0.0; 3], inv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+    let soft: Vec<(usize, usize)> = s.soft.iter().filter(|o| o.p.b("visible")).map(|o| (s.geos.len() + o.mesh, o.mat)).collect();
     let moments = (0..n).map(|i| {
         let t = t + open * ((i as f64 + 0.5) / n as f64 - 0.5);
         let gain = p.f("sky_gain", t);
+        let poses = s.poses(p, t);
         let sky = mul(rgb(p.color("sky")), gain);
-        Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t)).collect(), lights: s.lights.iter().map(|l| light(l, t)).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
+        Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t, &poses)).chain(soft.iter().map(|_| still)).collect(), lights: s.lights.iter().map(|l| light(l, t)).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
     }).collect();
     let int = |f: &str| p.n(f, 0.0) as usize;
-    let w = World::new(s.geos.iter().collect(), s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32);
+    let w = World::new(geos, s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).chain(soft.iter().copied()).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32);
     let (mut spp, mut denoise, mut k) = (int("spp"), int("denoise"), 1.0);
     if draft { (spp, denoise, k) = (spp.min(8), denoise.max(4), (size[0].max(size[1]) as f64 / 480.0).max(1.0)) }
     let [x, y] = size.map(|v| (v as f64 / k).round().max(1.0) as usize);
@@ -178,4 +329,86 @@ pub fn render(s: &Scene, p: &Props, t: f64, open: f64, size: [usize; 2], threads
         *c = [v[0] * c[3], v[1] * c[3], v[2] * c[3], c[3]];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(objects: Value) -> Scene {
+        let mut r = Reader::bare();
+        let p = r.props("scene3d", "s", &json!({"type": "scene3d", "camera": {"eye": [0, 1, 5]}, "sky": "#FFFFFF", "objects": objects}));
+        let s = parse(&mut r, "s", &p);
+        assert!(r.issues.is_empty(), "{:?}", r.issues);
+        s
+    }
+    fn floor() -> Value { json!({"mesh": {"type": "plane", "size": [40, 1, 40]}, "physics": {"type": "fixed", "bounce": 0}}) }
+
+    #[test]
+    fn bodies_follow_the_formulas() {
+        let s = scene(json!([floor(),
+            {"mesh": {"type": "sphere", "radius": 0.1}, "pos": [0, 2.1, 0], "physics": {"bounce": 0.8, "drag": 0}},
+            {"mesh": {"type": "box", "size": [0.4, 0.2, 0.4]}, "pos": [5, 0.1, 0], "physics": {"velocity": [0, 0, 4], "friction": 0.4, "bounce": 0, "drag": 0}},
+            {"mesh": {"type": "torus", "radius": 0.3, "radius2": 0.1}, "pos": [-5, 0.8, 0], "rot": [70, 0, 0], "physics": {"bounce": 0}}]));
+        let (p, none) = (s.physics.as_ref().unwrap(), Reader::bare().props("scene3d", "", &json!({"type": "scene3d"})));
+        let y = |t: f64, i: usize| p.at(&none, t * 60.0)[i].0[1] as f64;
+        // Falls 0.5 g t^2.
+        assert!((y(0.5, 1) - (2.1 - 0.5 * 9.81 * 0.25)).abs() < 0.01, "{}", y(0.5, 1));
+        // Lands after 0.639 s and rises to 0.8 * 0.8 of the height.
+        let top = (40..90).map(|f| y(f as f64 / 60.0, 1)).fold(0.0, f64::max);
+        assert!((top - 0.1 - 2.0 * 0.64).abs() < 0.05, "{top}");
+        // Slides v^2 / (2 mu g); the friction of a pair is the root of both.
+        let far = p.at(&none, 240.0)[2].0[2] as f64;
+        assert!((far - 16.0 / (2.0 * 0.2f64.sqrt() * 9.81)).abs() < 0.05, "{far}");
+        // A ring ends flat on the floor.
+        assert!((y(5.0, 3) - 0.1).abs() < 0.005, "{}", y(5.0, 3));
+    }
+
+    #[test]
+    fn stacks_stand_and_any_order_gives_the_same_poses() {
+        let mut o = vec![floor()];
+        for i in 0..10 { o.push(json!({"mesh": {"type": "box", "size": [0.4, 0.4, 0.4], "bevel": 0.02}, "pos": [0, 0.2 + 0.4 * i as f64, 0], "physics": {}})) }
+        o.push(json!({"mesh": {"type": "box", "size": [1, 1, 0.2]}, "pos": [3, 0.5, 0], "physics": {"type": "fixed", "break": {"pieces": 60}}}));
+        o.push(json!({"mesh": {"type": "sphere", "radius": 0.15}, "pos": [3, 0.6, 2], "physics": {"velocity": [0, 1, -8], "density": 7800}}));
+        let o = Value::Array(o);
+        let (a, b) = (scene(o.clone()), scene(o));
+        let (a, b) = (a.physics.unwrap(), b.physics.unwrap());
+        let none = Reader::bare().props("scene3d", "", &json!({}));
+        let late = a.at(&none, 300.0);
+        for f in [7.0, 31.25, 300.0, 90.0] { assert!(a.at(&none, f) == b.at(&none, f)) }
+        for (i, p) in late[1..11].iter().enumerate() { assert!((p.0[1] - 0.2 - 0.4 * i as f32).abs() < 0.01 && p.0[0].abs() < 0.01, "{i} {p:?}") }
+        let n = late.len();
+        assert!(n > 60, "{n}");
+        // The hit wall falls apart, nothing goes through the floor.
+        let moved = late[11..n - 1].iter().filter(|p| len(sub(p.0, [3.0, 0.5, 0.0])) > 0.05).count();
+        assert!(moved > 20, "{moved}");
+        assert!(late.iter().zip(&a.sim.pieces).all(|(p, q)| (0..8).map(|k| add(p.0, rows(&sim::matrix(p.1), std::array::from_fn(|i| if k >> i & 1 == 0 { q.lo[i] } else { q.hi[i] })))[1]).fold(f32::MIN, f32::max) > -0.02));
+    }
+    #[test]
+    fn cloth_drapes_hangs_and_holds_air() {
+        let s = scene(json!([floor(),
+            {"mesh": {"type": "sphere", "radius": 0.5}, "pos": [0, 0.5, 0], "physics": {"type": "fixed"}},
+            {"mesh": {"type": "plane", "size": [1.2, 1, 1.2]}, "pos": [0, 1.1, 0], "cloth": {"cells": 24}},
+            {"mesh": {"type": "plane", "size": [1, 1, 1]}, "pos": [5, 2, 0], "rot": [90, 0, 0], "cloth": {"cells": 16, "pins": ["-z"]}},
+            {"mesh": {"type": "sphere", "radius": 0.4, "segments": 24}, "pos": [-5, 0.5, 0], "cloth": {"cells": 12, "pressure": 1000}}]));
+        let (p, none) = (s.physics.as_ref().unwrap(), Reader::bare().props("scene3d", "", &json!({})));
+        let m = p.soft(&none, 90.0);
+        let ends = |m: &mesh::Mesh, k: usize| m.iter().flat_map(|t| t.p).map(|p| p[k]).fold([f32::MAX, f32::MIN], |a, v| [a[0].min(v), a[1].max(v)]);
+        // It hangs over the ball and nowhere enters it.
+        assert!(m[0].iter().flat_map(|t| t.p).all(|q| len(sub(q, [0.0, 0.5, 0.0])) > 0.5));
+        assert!((ends(&m[0], 1)[1] - 1.0).abs() < 0.03 && ends(&m[0], 1)[0] < 0.75, "{:?}", ends(&m[0], 1));
+        // Cotton of a meter barely stretches under its own weight, and its pins stay.
+        let y = ends(&m[1], 1);
+        assert!((y[1] - 2.5).abs() < 1e-3 && (y[0] - 1.5).abs() < 0.02, "{y:?}");
+        // The ball of cloth keeps its air.
+        let v = mesh::solid(&m[2]).0;
+        assert!((v / (4.0 / 3.0 * std::f32::consts::PI * 0.064) - 1.0).abs() < 0.08, "{v}");
+        assert!(p.soft(&none, 41.0).concat().iter().zip(&scene_again(&s, 41.0)).all(|(a, b)| a.p == b.p));
+    }
+    /// The same scene asked for one frame only.
+    fn scene_again(s: &Scene, t: f64) -> mesh::Mesh {
+        let p = s.physics.as_ref().unwrap();
+        *p.run.lock().unwrap() = Run::default();
+        p.soft(&Reader::bare().props("scene3d", "", &json!({})), t).concat()
+    }
 }
