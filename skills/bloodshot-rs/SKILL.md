@@ -32,5 +32,5 @@ Try a value without editing: `--set media.title.size=120`, or `--set 'clips.titl
 - Movement: `ease` `spring` for arrivals, `bezier` [0.38,0,0.21,1] for long moves, `linear` only for constant drift. Stagger by 2 to 4 frames. Hold a title for at least one second.
 - Large areas of one flat colour look cheap. Use a dark gradient, a little `film_grain` on an `adjustment` clip and one accent colour.
 - Sound: a `synth` source has `tick`, `kick`, `bell`, `whoosh`, `riser`, `pad` and more. Put the note on the same marker or beat as the picture. Set `master.lufs` to -14 for the web.
-- 3D: read `schema scene3d`, `camera`, `light`, `material`, `object`, `mesh`. Work with `--draft`, and render the final frames last: a 720p frame with 64 samples takes about 13 seconds on an M4. Without `sky_visible` the background is transparent, so put a clip below it.
+- 3D: read `schema scene3d`, `camera`, `light`, `material`, `object`, `mesh`. Work with `--draft` and raise `spp` last. A 720p frame with 64 samples takes about 1 second on an M4, which uses the GPU, and about 13 seconds on its CPU. The answer says which one ran in `3d`; other computers always use the CPU. Without `sky_visible` the background is transparent, so put a clip below it.
 - `model film.json -o out.glb` saves the 3D objects for other programs.
