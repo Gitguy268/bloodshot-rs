@@ -120,6 +120,10 @@ impl Props {
             _ => None,
         }
     }
+    /// Always zero.
+    pub fn is_still(&self, name: &str) -> bool {
+        self.track(name).is_none_or(|k| k.is_static() && k.0[0].v.iter().all(|v| *v == 0.0))
+    }
     pub fn is_static(&self) -> bool {
         self.0.iter().all(|(_, v)| !matches!(v, Val::Num(t) if !t.is_static()))
     }
@@ -349,6 +353,12 @@ impl Reader {
         let first = if v[0].is_object() { &v[0]["value"] } else { v };
         let f = Field { name: "scale", kind: if first.is_array() { "vec3" } else { "num" }, arg: "-100000..100000", default: None, optional: false, keys: true };
         self.keyed(path, v, &f).unwrap_or(Track::constant(vec![1.0]))
+    }
+
+    /// Three numbers or keys of them.
+    pub fn triple(&mut self, path: &str, v: &Value) -> Track {
+        let f = Field { name: "", kind: "vec3", arg: "-100000..100000", default: None, optional: false, keys: true };
+        self.keyed(path, v, &f).unwrap_or(Track::constant(vec![0.0; 3]))
     }
 
     pub fn props(&mut self, topic: &str, path: &str, v: &Value) -> Props {

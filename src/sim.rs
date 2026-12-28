@@ -44,7 +44,7 @@ pub fn mix(a: Pose, b: Pose, t: f32) -> Pose {
     let s = if (0..4).map(|i| a.1[i] * b.1[i]).sum::<f32>() < 0.0 { -1.0 } else { 1.0 };
     (lerp(a.0, b.0, t), norm(std::array::from_fn(|i| a.1[i] + (b.1[i] * s - a.1[i]) * t)))
 }
-fn invert(m: [V3; 3]) -> [V3; 3] {
+pub fn invert(m: [V3; 3]) -> [V3; 3] {
     let c = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])];
     let d = dot(m[0], c[0]);
     if d.abs() < 1e-30 { return [[0.0; 3]; 3] }

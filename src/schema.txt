@@ -432,6 +432,7 @@ matte bool =false
 ## scene3d
 - A path-traced 3D scene. Right-handed, y up, meters. Keys count source frames. Rendered once per frame, with motion blur from the film's shutter.
 - Look: one big soft key light, a dim fill, a bright rim, roughness above 0.1, bevels on edges. Raise spp last.
+- Outside: use sun instead of sky and lights, with sky_visible true.
 type tag
 size vec2 16..7680 ? ; default the clip rect
 camera any ; see topic camera
@@ -440,6 +441,7 @@ liquid any ? ; water in a tank, see topic liquid
 lights any ? ; list, see topic light
 materials any ? ; {id: material}, see topic material
 objects any ? ; list, see topic object
+sun any ? ; a real sky with its sun, instead of sky, see topic sun
 sky color ? ; uniform light from everywhere
 sky_top color ? ; with sky: gradient from horizon (sky) to zenith
 sky_gain 0..1000 =1 k
@@ -452,7 +454,7 @@ clamp 0..1000 =20 ; limit for fireflies, 0 turns it off
 denoise 0..6 =3 ; filter passes, 0 turns it off
 seed int 0..4294967295 =1
 gravity vec3 -1000..1000 =0,-9.81,0 ; for objects with physics or cloth
-wind vec3 -200..200 =0,0,0 k ; m/s, moves cloth
+wind vec3 -200..200 =0,0,0 k ; m/s, moves cloth, smoke, trees, hair and clouds
 gust 0..1 =0.4 ; how uneven the wind is
 
 ## camera
@@ -484,6 +486,7 @@ metallic 0..1 =0
 roughness 0..1 =0.5
 ior 1..3 =1.5
 transmission 0..1 =0
+translucency 0..1 =0 ; light that shines through thin things: leaves and grass 0.5, curtains and paper 0.3
 clearcoat 0..1 =0
 coat_roughness 0..1 =0.05
 bump 0..1 =0 ; noise bump strength
@@ -499,6 +502,81 @@ scale any =1 ; number, [x,y,z] or keys
 visible bool =true
 physics any ? ; lets it fall, collide or break, see topic physics
 cloth any ? ; makes it hang, drape and blow, see topic cloth
+hair any ? ; grows hair, fur or grass on it, see topic hair
+motion any ? ; moves a figure or a rigged .glb, see topic motion
+
+## sun
+- Sun and sky from one position, in the right colors at every hour. Clear noon needs exposure 0, a sunset about 2.
+elevation -12..90 =35 k ; degrees above the horizon; 2 is sunset, below 0 is dusk
+azimuth -360000..360000 =40 k ; 0 is +z, 90 is +x
+haze 0..20 =1 k ; dust near the ground; 4 is milky
+clouds 0..1 =0 k ; how much of the sky they cover. The wind moves them
+cloud_size 0.05..20 =1
+angle 0..90 =0.53 ; size of the sun in degrees; larger gives softer shadows
+seed int 0..4294967295 =1
+
+## hair
+- Strands that stand on the surface. Grass: a plane with length 0.12, width 0.004, lie 0, droop 0.3. Fur: length 0.03, lie 0.6. It bends in the scene's wind. Not for objects with physics or cloth.
+count int 1..400000 =20000 ; more and thinner looks better; count * joints at most 600000
+length 0.0001..100 =0.1 ; meters
+width 0.000001..10 =0.0008
+curl 0..20 =0 ; turns over its length
+droop 0..10 =0.6 ; how far it hangs down
+lie 0..1 =0.2 ; 0 stands up, 1 lies flat
+joints int 2..16 =5 ; bends per strand
+material str ? ; default the object's
+seed int 0..4294967295 =1
+
+## ocean
+- A mesh type. Finest in the middle, so put the middle near the camera. Use a dark opaque material: color #04202A, roughness 0.04, ior 1.33. Nothing floats on it; use liquid for that.
+type tag
+size vec3 0.1..100000 =120,1,120 ; x and z
+height 0..30 =0.6 ; from trough to crest, as sailors report it; 0.1 calm, 4 rough
+length 0.1..1000 =14 ; from crest to crest of the large waves
+chop 0..1 =0.8 ; 0 round, 1 sharp crests
+heading -360000..360000 =0 ; where the waves go; 0 is +z, 90 is +x
+segments int 8..1000 =320
+seed int 0..4294967295 =1
+
+## tree
+- A mesh type that stands on its origin. The object's material is the bark. Without wind, equal trees share their memory, so vary them with rot and scale.
+type tag
+kind oak|birch|pine|bush =oak
+height 0.05..200 =8
+leaves 0..3 =1 ; share of the usual number, 0 for winter
+leaf str ? ; material, default green
+seed int 0..4294967295 =1
+
+## figure
+- A mesh type: a simple person that stands on its origin and looks along +z. The object's material is the skin. Move it with the object's motion.
+type tag
+height 0.05..100 =1.75
+build 0.6..1.6 =1 ; thin to heavy
+head 0.7..2.5 =1 ; larger looks like a cartoon
+top str ? ; materials of the clothes, default the skin
+bottom str ?
+shoes str ?
+hair any ? ; topic hair; try count 30000, length 0.09, width 0.0009, lie 0.8
+
+## motion
+- For a figure or a rigged .glb (mesh type file; joints named like Mixamo, Blender or Unreal). A walk or run goes forward from the object's pos by itself, along its own +z; feet don't slide. No motion blur inside the body.
+- Order: type, clip or bvh first, then joints, then reach and look.
+type still|idle|walk|run|sit =idle ; sit: on a seat 0.27 * height above the ground, behind the origin
+speed 0..12 =1.4 k ; m/s for walk and run; key it to 0 to stop
+in_place bool =false ; walk without moving forward
+start time =0
+rate 0..10 =1 ; speed of a clip, bvh or idle
+loop bool =true ; repeat a clip or bvh
+clip str ? ; name of an animation in the .glb
+bvh str ? ; motion capture file
+joints any ? ; extra turns {"LeftArm":[x,y,z] or keys}, degrees around the object's axes
+reach any ? ; points that hands and feet hold on to: {"RightHand":[x,y,z] or keys}, also LeftHand, LeftFoot, RightFoot, in the scene
+look vec3 -100000..100000 ? k ; point in the scene that the head turns to
+mouth 0..1 =0 k ; how far it is open
+smile -1..1 =0 k
+blink bool =true
+speech str ? ; sound file that the lips follow; add the same file as an audio clip
+speech_at time =0
 
 ## physics
 - Only objects with physics touch each other. Meshes must be closed, except a plane, which is a thick floor. The scale can't have keys.
@@ -571,7 +649,7 @@ to time ? ; stops here
 
 ## mesh
 - All are centered on the origin except lathe, sweep, extrude and file. Files use the object's material, not their own.
-type box|sphere|cylinder|cone|torus|plane|lathe|sweep|extrude|text|file|sdf
+type box|sphere|cylinder|cone|torus|plane|lathe|sweep|extrude|text|file|sdf ; also ocean, tree and figure, with the fields of their own topics
 size vec3 0.00001..100000 =1,1,1 ; box: x,y,z; plane: x,z; text: y is the font size
 radius 0.00001..100000 =0.5
 radius2 0..100000 =0 ; cone top; torus tube; sweep end

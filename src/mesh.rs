@@ -43,7 +43,7 @@ pub fn smooth(m: &mut Mesh, crease: f32) {
 }
 
 /// Joins a grid of points into triangles, leaving out the ones without area.
-fn grid(w: usize, h: usize, at: impl Fn(usize, usize) -> V3) -> Mesh {
+pub fn grid(w: usize, h: usize, at: impl Fn(usize, usize) -> V3) -> Mesh {
     let mut out = vec![];
     for y in 0..h { for x in 0..w {
         let c = |i: usize, j: usize| (at(x + i, y + j), [(x + i) as f32 / w as f32, (y + j) as f32 / h as f32]);
@@ -541,17 +541,25 @@ fn stl(b: &[u8]) -> Result<Mesh, String> {
     Ok(v.chunks_exact(3).map(|c| tri([c[0], c[1], c[2]], [[0.0; 2]; 3])).collect())
 }
 
-fn glb(b: &[u8]) -> Result<Mesh, String> {
-    let bad = || "not a usable .glb file (uncompressed, with its data inside)".to_string();
-    let word = |i: usize| b.get(i..i + 4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize);
-    if b.get(..4) != Some(b"glTF") { return Err(bad()) }
-    let json_len = word(12).ok_or_else(bad)?;
-    let doc: Value = serde_json::from_slice(b.get(20..20usize.saturating_add(json_len)).ok_or_else(bad)?).map_err(|_| bad())?;
-    let bin = b.get(28 + json_len..).unwrap_or(&[]);
-    let read = |ix: &Value, want: usize| -> Option<Vec<Vec<f32>>> {
-        let a = &doc["accessors"][ix.as_u64()? as usize];
-        let v = &doc["bufferViews"][a["bufferView"].as_u64()? as usize];
-        let n = match a["type"].as_str()? { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, _ => return None };
+pub type M4 = [[f32; 4]; 4];
+/// `a` after `b`, by columns.
+pub fn times(a: &M4, b: &M4) -> M4 { std::array::from_fn(|c| std::array::from_fn(|r| (0..4).map(|k| a[k][r] * b[c][k]).sum())) }
+
+/// An opened .glb file.
+pub struct Glb<'a> { pub doc: Value, bin: &'a [u8] }
+
+impl<'a> Glb<'a> {
+    pub fn open(b: &'a [u8]) -> Option<Glb<'a>> {
+        let word = |i: usize| b.get(i..i + 4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize);
+        if b.get(..4) != Some(b"glTF") { return None }
+        let json_len = word(12)?;
+        let doc = serde_json::from_slice(b.get(20..20usize.saturating_add(json_len))?).ok()?;
+        Some(Glb { doc, bin: b.get(28 + json_len..).unwrap_or(&[]) })
+    }
+    pub fn read(&self, ix: &Value, want: usize) -> Option<Vec<Vec<f32>>> {
+        let a = &self.doc["accessors"][ix.as_u64()? as usize];
+        let v = &self.doc["bufferViews"][a["bufferView"].as_u64()? as usize];
+        let n = match a["type"].as_str()? { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16, _ => return None };
         let kind = a["componentType"].as_u64()?;
         let size = match kind { 5121 => 1, 5123 => 2, 5125 | 5126 => 4, _ => return None };
         let stride = v["byteStride"].as_u64().map_or(n * size, |s| s as usize);
@@ -560,24 +568,45 @@ fn glb(b: &[u8]) -> Result<Mesh, String> {
         if n < want || count > MAX_TRIS * 3 { return None }
         (0..count).map(|i| (0..want).map(|k| {
             let at = from.checked_add(i.checked_mul(stride)?)?.checked_add(k * size)?;
-            let c = bin.get(at..at.checked_add(size)?)?;
+            let c = self.bin.get(at..at.checked_add(size)?)?;
             Some(match kind { 5121 => c[0] as f32, 5123 => u16::from_le_bytes([c[0], c[1]]) as f32, 5125 => f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])), _ => f32::from_le_bytes([c[0], c[1], c[2], c[3]]) })
         }).collect()).collect()
-    };
-    // Whole numbers of 32 bits travel through `read` as raw bits.
-    let wide = |ix: &Value| ix.as_u64().is_some_and(|i| doc["accessors"][i as usize]["componentType"] == 5125);
-    type M4 = [[f32; 4]; 4];
-    let times = |a: &M4, b: &M4| -> M4 { std::array::from_fn(|c| std::array::from_fn(|r| (0..4).map(|k| a[k][r] * b[c][k]).sum())) };
-    let local = |n: &Value| -> M4 {
-        let f = |v: &Value, i: usize, d: f32| v[i].as_f64().map_or(d, |v| v as f32);
-        if n["matrix"].is_array() { return std::array::from_fn(|c| std::array::from_fn(|r| f(&n["matrix"], c * 4 + r, 0.0))) }
-        let q: [f32; 4] = std::array::from_fn(|i| f(&n["rotation"], i, if i == 3 { 1.0 } else { 0.0 }));
-        let s: V3 = std::array::from_fn(|i| f(&n["scale"], i, 1.0));
-        let [x, y, z, w] = q;
-        let r = [[1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)], [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)], [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)]];
-        let t = &n["translation"];
-        [[r[0][0] * s[0], r[0][1] * s[0], r[0][2] * s[0], 0.0], [r[1][0] * s[1], r[1][1] * s[1], r[1][2] * s[1], 0.0], [r[2][0] * s[2], r[2][1] * s[2], r[2][2] * s[2], 0.0], [f(t, 0, 0.0), f(t, 1, 0.0), f(t, 2, 0.0), 1.0]]
-    };
+    }
+    /// The corners of a primitive with `count` points.
+    pub fn corners(&self, prim: &Value, count: usize) -> Option<Vec<usize>> {
+        let ix = &prim["indices"];
+        if ix.is_null() { return Some((0..count).collect()) }
+        // Whole numbers of 32 bits travel through `read` as raw bits.
+        let wide = self.doc["accessors"][ix.as_u64()? as usize]["componentType"] == 5125;
+        Some(self.read(ix, 1)?.iter().map(|v| if wide { v[0].to_bits() as usize } else { v[0] as usize }).collect())
+    }
+}
+
+/// Moved, turned and scaled, as a .glb file writes it.
+pub fn placed(t: V3, q: [f32; 4], s: V3) -> M4 {
+    let [x, y, z, w] = q;
+    let r = [[1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)], [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)], [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)]];
+    [[r[0][0] * s[0], r[0][1] * s[0], r[0][2] * s[0], 0.0], [r[1][0] * s[1], r[1][1] * s[1], r[1][2] * s[1], 0.0], [r[2][0] * s[2], r[2][1] * s[2], r[2][2] * s[2], 0.0], [t[0], t[1], t[2], 1.0]]
+}
+
+/// Place, turn and scale of a node.
+pub fn local(n: &Value) -> (V3, [f32; 4], V3) {
+    let f = |v: &Value, i: usize, d: f32| v[i].as_f64().map_or(d, |v| v as f32);
+    (std::array::from_fn(|i| f(&n["translation"], i, 0.0)), std::array::from_fn(|i| f(&n["rotation"], i, if i == 3 { 1.0 } else { 0.0 })), std::array::from_fn(|i| f(&n["scale"], i, 1.0)))
+}
+
+/// The way from a node to its parent.
+pub fn to_parent(n: &Value) -> M4 {
+    if n["matrix"].is_array() { return std::array::from_fn(|c| std::array::from_fn(|r| n["matrix"][c * 4 + r].as_f64().unwrap_or(0.0) as f32)) }
+    let (t, q, s) = local(n);
+    placed(t, q, s)
+}
+
+fn glb(b: &[u8]) -> Result<Mesh, String> {
+    let bad = || "not a usable .glb file (uncompressed, with its data inside)".to_string();
+    let file = Glb::open(b).ok_or_else(bad)?;
+    let doc = &file.doc;
+    let read = |ix: &Value, want: usize| file.read(ix, want);
     let one: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let empty = vec![];
     let nodes = doc["nodes"].as_array().unwrap_or(&empty);
@@ -588,7 +617,7 @@ fn glb(b: &[u8]) -> Result<Mesh, String> {
         seen += 1;
         if seen > 100_000 { return Err("the .glb node tree is too large".into()) }
         let Some(n) = nodes.get(i) else { continue };
-        let m = times(&up, &local(n));
+        let m = times(&up, &to_parent(n));
         todo.extend(n["children"].as_array().unwrap_or(&empty).iter().filter_map(|c| Some((c.as_u64()? as usize, m))));
         let Some(mesh) = n["mesh"].as_u64() else { continue };
         for prim in doc["meshes"][mesh as usize]["primitives"].as_array().unwrap_or(&empty) {
@@ -596,10 +625,7 @@ fn glb(b: &[u8]) -> Result<Mesh, String> {
             let pos = read(&prim["attributes"]["POSITION"], 3).ok_or_else(bad)?;
             let nrm = read(&prim["attributes"]["NORMAL"], 3);
             let uv = read(&prim["attributes"]["TEXCOORD_0"], 2);
-            let ix: Vec<usize> = if prim["indices"].is_null() { (0..pos.len()).collect() } else {
-                let big = wide(&prim["indices"]);
-                read(&prim["indices"], 1).ok_or_else(bad)?.iter().map(|v| if big { v[0].to_bits() as usize } else { v[0] as usize }).collect()
-            };
+            let ix = file.corners(prim, pos.len()).ok_or_else(bad)?;
             // Normals follow the inverse transpose, here built from cross products.
             let a: [V3; 3] = std::array::from_fn(|c| [m[c][0], m[c][1], m[c][2]]);
             let co = [cross(a[1], a[2]), cross(a[2], a[0]), cross(a[0], a[1])];

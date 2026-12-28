@@ -1,6 +1,7 @@
 //! Path tracer for the CPU, and the noise filter for both. trace.metal is the same tracer for Apple GPUs: next-event estimation with MIS, GGX metal, glass and clearcoat, and a guided blur for noise.
 use crate::draw::{Plane, Px};
 use crate::fx::fbm;
+use crate::nature::Dome;
 use crate::mesh::{Tri, V3, add, cross, dot, len, lerp, mul, sub, unit};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -136,13 +137,20 @@ impl Bvh {
 struct Wide { lo: [[f32; 4]; 3], hi: [[f32; 4]; 3], at: [u32; 4], n: [u32; 4] }
 impl Default for Wide { fn default() -> Self { Wide { lo: [[f32::MAX; 4]; 3], hi: [[f32::MIN; 4]; 3], at: [u32::MAX; 4], n: [0; 4] } } }
 
-pub struct Geo { tris: Vec<Tri>, bvh: Bvh, /** First corner and two edges. */ edges: Vec<[V3; 3]> }
+/// The search tree is only made when the CPU traces.
+pub struct Geo { tris: Vec<Tri>, all: Box3, tree: OnceLock<Tree> }
+/// The first corner and two edges of every triangle, in the order of the search tree.
+struct Tree { bvh: Bvh, edges: Vec<[V3; 3]> }
 
 impl Geo {
     pub fn new(m: &[Tri]) -> Geo {
-        let bvh = Bvh::new(&m.iter().map(|t| t.p.iter().fold(EMPTY, |b, p| join(b, [*p, *p]))).collect::<Vec<_>>());
-        let tris: Vec<Tri> = bvh.order.iter().map(|i| m[*i as usize]).collect();
-        Geo { edges: tris.iter().map(|t| [t.p[0], sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])]).collect(), tris, bvh }
+        Geo { tris: m.to_vec(), all: m.iter().flat_map(|t| t.p).fold(EMPTY, |b, p| join(b, [p, p])), tree: OnceLock::new() }
+    }
+    fn tree(&self) -> &Tree {
+        self.tree.get_or_init(|| {
+            let bvh = Bvh::new(&self.tris.iter().map(|t| t.p.iter().fold(EMPTY, |b, p| join(b, [*p, *p]))).collect::<Vec<_>>());
+            Tree { edges: bvh.order.iter().map(|i| { let t = &self.tris[*i as usize]; [t.p[0], sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])] }).collect(), bvh }
+        })
     }
     pub fn tris(&self) -> &[Tri] { &self.tris }
 }
@@ -156,7 +164,7 @@ fn cols(m: &[V3; 3], v: V3) -> V3 { add(add(mul(m[0], v[0]), mul(m[1], v[1])), m
 #[derive(Clone)]
 pub struct Material {
     pub color: V3, pub color2: V3, pub pattern: u8, pub scale: f32, pub image: Option<std::sync::Arc<Vec<Plane>>>,
-    pub metal: f32, pub rough: f32, pub ior: f32, pub glass: f32, pub coat: f32, pub coat_rough: f32, pub bump: f32, pub glow: V3,
+    pub metal: f32, pub rough: f32, pub ior: f32, pub glass: f32, pub thin: f32, pub coat: f32, pub coat_rough: f32, pub bump: f32, pub glow: V3,
 }
 
 pub enum Light {
@@ -229,7 +237,7 @@ fn next(roll: &mut u32) -> f32 { *roll = roll.wrapping_mul(747796405).wrapping_a
 
 pub struct World<'a> {
     pub geos: Vec<&'a Geo>, pub mats: Vec<Material>, pub objects: Vec<(usize, usize)>, pub moments: Vec<Moment>,
-    pub sky_visible: bool, pub bounces: usize, pub clamp: f32, pub seed: u32, tree: Option<Bvh>, pub glass: bool, pub fog: Option<Fog>,
+    pub sky_visible: bool, pub bounces: usize, pub clamp: f32, pub seed: u32, tree: Option<Bvh>, pub glass: bool, pub fog: Option<Fog>, /** Takes the place of the sky colors. */ pub dome: Option<Dome>,
 }
 
 #[derive(Clone, Copy)]
@@ -319,7 +327,7 @@ fn energy(c: f32, rough: f32) -> [f32; 2] {
 fn alpha(rough: f32) -> f32 { (rough * rough).max(0.0015) }
 
 /// The opaque part of a surface, ready for one outgoing direction.
-struct Surface { f0: V3, boost: V3, diffuse: V3, a: f32, coat: f32, ca: f32, under: f32, pick: [f32; 3] }
+struct Surface { f0: V3, boost: V3, diffuse: V3, a: f32, coat: f32, ca: f32, under: f32, thin: f32, pick: [f32; 3] }
 
 impl Surface {
     fn new(m: &Material, color: V3, o: V3) -> Surface {
@@ -336,18 +344,19 @@ impl Surface {
         let lum = |c: V3| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         let w = [m.coat * (0.04 * ca + cb), lum(spec) * under, lum(diffuse) * under];
         let sum = (w[0] + w[1] + w[2]).max(1e-9);
-        Surface { f0, boost, diffuse, a: alpha(m.rough), coat: m.coat, ca: alpha(m.coat_rough), under, pick: w.map(|v| v / sum) }
+        Surface { f0, boost, diffuse, a: alpha(m.rough), coat: m.coat, ca: alpha(m.coat_rough), under, thin: m.thin, pick: w.map(|v| v / sum) }
     }
     /// Reflected share times cosine, and the density of `sample`.
     fn eval(&self, o: V3, i: V3) -> (V3, f32) {
+        if o[2] > 0.0 && i[2] < 0.0 && self.thin > 0.0 { let c = -i[2] * self.thin / PI; return (mul(self.diffuse, self.under * c), self.pick[2] * c) }
         if i[2] <= 0.0 || o[2] <= 0.0 { return ([0.0; 3], 0.0) }
         let h = unit(add(o, i));
         let c = dot(o, h);
         let lobe = |a: f32| ggx_d(h, a) / (1.0 + lambda(o[2], a) + lambda(i[2], a)) / (4.0 * o[2]);
         let f = schlick(self.f0, c);
         let s = lobe(self.a) * self.under;
-        let mut v: V3 = std::array::from_fn(|k| f[k] * self.boost[k] * s + self.diffuse[k] * self.under * i[2] / PI);
-        let mut pdf = self.pick[1] * ggx_pdf(o, h, self.a) + self.pick[2] * i[2] / PI;
+        let mut v: V3 = std::array::from_fn(|k| f[k] * self.boost[k] * s + self.diffuse[k] * self.under * (1.0 - self.thin) * i[2] / PI);
+        let mut pdf = self.pick[1] * ggx_pdf(o, h, self.a) + self.pick[2] * (1.0 - self.thin) * i[2] / PI;
         if self.coat > 0.0 {
             let k = self.coat * schlick([0.04; 3], c)[0] * lobe(self.ca);
             v = v.map(|x| x + k);
@@ -358,7 +367,8 @@ impl Surface {
     fn sample(&self, o: V3, lobe: f32, u: [f32; 2]) -> V3 {
         if lobe >= self.pick[0] + self.pick[1] {
             let (r, (s, c)) = (u[0].sqrt(), (TAU * u[1]).sin_cos());
-            return [r * c, r * s, (1.0 - u[0]).max(0.0).sqrt()];
+            let z = (1.0 - u[0]).max(0.0).sqrt();
+            return [r * c, r * s, if lobe - self.pick[0] - self.pick[1] < self.thin * self.pick[2] { -z } else { z }];
         }
         let h = ggx_sample(o, if lobe < self.pick[0] { self.ca } else { self.a }, u);
         sub(mul(h, 2.0 * dot(o, h)), o)
@@ -434,7 +444,7 @@ pub struct Dot { c: V3, a: f32, albedo: V3, n: V3, p: V3, m1: f32, m2: f32 }
 impl<'a> World<'a> {
     pub fn new(geos: Vec<&'a Geo>, mats: Vec<Material>, objects: Vec<(usize, usize)>, moments: Vec<Moment>, sky_visible: bool, bounces: usize, clamp: f32, seed: u32, fog: Option<Fog>) -> Self {
         let boxes: Vec<Box3> = objects.iter().enumerate().map(|(i, (g, _))| {
-            let b = geos[*g].bvh.all;
+            let b = geos[*g].all;
             moments.iter().fold(EMPTY, |a, m| (0..8).fold(a, |a, k| {
                 let c: V3 = std::array::from_fn(|i| b[k >> i & 1][i]);
                 let q = add(rows(&m.places[i].m, c), m.places[i].at);
@@ -442,7 +452,7 @@ impl<'a> World<'a> {
             }))
         }).collect();
         let glass = objects.iter().any(|o| mats[o.1].glass > 0.0);
-        World { geos, mats, objects, moments, sky_visible, bounces, clamp, seed, tree: (!boxes.is_empty()).then(|| Bvh::new(&boxes)), glass, fog }
+        World { geos, mats, objects, moments, sky_visible, bounces, clamp, seed, tree: (!boxes.is_empty()).then(|| Bvh::new(&boxes)), glass, fog, dome: None }
     }
 
     fn cast(&self, m: &Moment, o: V3, d: V3, mut far: f32, any: bool) -> Option<Hit> {
@@ -453,6 +463,7 @@ impl<'a> World<'a> {
             let obj = tree.order[k] as usize;
             let (p, g) = (&m.places[obj], self.geos[self.objects[obj].0]);
             let (o, d) = (rows(&p.inv, sub(o, p.at)), rows(&p.inv, d));
+            let g = g.tree();
             g.bvh.walk(0, o, safe(d), far, &mut |k, far| {
                 let [p, e1, e2] = g.edges[k];
                 let q = cross(d, e2);
@@ -467,7 +478,7 @@ impl<'a> World<'a> {
                 let h = dot(e2, r) / det;
                 if h <= 0.0 || h >= *far { return false }
                 *far = h;
-                best = Some(Hit { t: h, obj, tri: k, u, v });
+                best = Some(Hit { t: h, obj, tri: g.bvh.order[k] as usize, u, v });
                 any
             })
         });
@@ -508,7 +519,7 @@ impl<'a> World<'a> {
         (ng, ns, std::array::from_fn(|i| t.uv[0][i] * w[0] + t.uv[1][i] * w[1] + t.uv[2][i] * w[2]), blend(&t.p))
     }
 
-    fn sky(&self, m: &Moment, d: V3) -> V3 { lerp(m.sky, m.sky_top, d[1].clamp(0.0, 1.0).sqrt()) }
+    fn sky(&self, m: &Moment, d: V3) -> V3 { if let Some(s) = &self.dome { return s.at(d) } lerp(m.sky, m.sky_top, d[1].clamp(0.0, 1.0).sqrt()) }
 
     fn color(&self, m: &Material, p: V3, uv: [f32; 2]) -> V3 {
         let q = mul(p, 1.0 / m.scale);
@@ -627,7 +638,8 @@ impl<'a> World<'a> {
                 last = None;
             } else {
                 let s = Surface::new(mat, color, wo);
-                let start = add(p, mul(ng, eps));
+                // Light that goes through starts on the other side.
+                let start = |w: V3| add(p, mul(ng, eps.copysign(dot(w, ng))));
                 // All lights at the first hit, one picked at random after it.
                 let all = depth == 0 && m.lights.len() <= 4;
                 let share = if all { 1.0 } else { 1.0 / m.lights.len() as f32 };
@@ -636,21 +648,22 @@ impl<'a> World<'a> {
                 for (i, (l, _)) in m.lights.iter().enumerate() {
                     if !all && i != one { continue }
                     let Some((w, t, e, q)) = l.sample(p, dice.two()) else { continue };
-                    if dot(w, ng) <= 0.0 { continue }
-                    let (b, pdf) = s.eval(wo, rows(&f, w));
+                    let i = rows(&f, w);
+                    if dot(w, ng) * i[2] <= 0.0 { continue }
+                    let (b, pdf) = s.eval(wo, i);
                     if b == [0.0; 3] { continue }
                     let q = q * share;
                     let weight = q / (q * q + pdf * pdf);
-                    let through = self.clear(m, start, w, if t == f32::MAX { t } else { t * 0.9999 - eps }, &mut roll);
+                    let through = self.clear(m, start(w), w, if t == f32::MAX { t } else { t * 0.9999 - eps }, &mut roll);
                     put(k, std::array::from_fn(|i| b[i] * e[i] * through[i] * weight), depth);
                 }
                 (lit, twice) = (true, false);
                 let wi = s.sample(wo, u0, u);
                 let (b, pdf) = s.eval(wo, wi);
                 d = unit(cols(&f, wi));
-                if pdf <= 0.0 || dot(d, ng) <= 0.0 { break }
+                if pdf <= 0.0 || dot(d, ng) * wi[2] <= 0.0 { break }
                 k = std::array::from_fn(|i| k[i] * b[i] / pdf);
-                o = start;
+                o = start(d);
                 last = Some((pdf, share));
             }
             if depth > 1 {
@@ -793,7 +806,7 @@ mod tests {
         mul(s, 1.0 / p.v.len() as f32)
     }
     fn white() -> Material {
-        Material { color: [1.0; 3], color2: [0.0; 3], pattern: 0, scale: 1.0, image: None, metal: 0.0, rough: 0.5, ior: 1.5, glass: 0.0, coat: 0.0, coat_rough: 0.1, bump: 0.0, glow: [0.0; 3] }
+        Material { color: [1.0; 3], color2: [0.0; 3], pattern: 0, scale: 1.0, image: None, metal: 0.0, rough: 0.5, ior: 1.5, glass: 0.0, thin: 0.0, coat: 0.0, coat_rough: 0.1, bump: 0.0, glow: [0.0; 3] }
     }
 
     #[test]

@@ -287,7 +287,7 @@ fn footage_is_followed_steadied_and_cleaned() {
     let (clean, empty, full) = (still("a.png", video("clean.mp4", json!({})), "20"), still("b.png", video("empty.mp4", json!({})), "20"), still("c.png", video("shot.mp4", json!({})), "20"));
     // Only where the disc was: elsewhere the pictures differ by their compression, which depends on the ffmpeg build.
     let gap = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
-    let disc_at: Vec<usize> = (0..full.len() / 4).map(|i| i * 4).filter(|i| gap(&full[*i..i + 3], &empty[*i..i + 3]) > 30.0).collect();
+    let disc_at: Vec<usize> = (0..full.len() / 3).map(|i| i * 3).filter(|i| gap(&full[*i..i + 3], &empty[*i..i + 3]) > 30.0).collect();
     let there = |v: &[u8]| disc_at.iter().map(|i| gap(&v[*i..i + 3], &empty[*i..i + 3])).sum::<f64>() / disc_at.len() as f64;
     assert!(disc_at.len() > 1000 && there(&clean) < 0.2 * there(&full), "{} {} {}", disc_at.len(), there(&clean), there(&full));
 
