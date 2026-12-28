@@ -2,7 +2,7 @@
 use crate::anim::{Ease, Key, Track};
 use crate::draw::{Outline, Plane};
 use crate::three::Scene;
-use crate::{draw, media::Video, text::Face, three};
+use crate::{draw, footage, media::Video, text::Face, three};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -423,11 +423,15 @@ pub struct Fx {
     pub kind: String,
     pub p: Props,
     pub lut: Option<Arc<crate::fx::Cube>>,
+    /// The clip that a difference key compares with.
+    pub plate: Option<usize>,
     pub corners: [[f64; 2]; 4],
 }
 
 pub struct Matte { pub clip: usize, pub luma: bool, pub invert: bool }
 pub struct Transition { pub kind: String, pub dur: f64, pub dir: [f64; 2] }
+/// Moves a clip along with something in the video of clip `to`.
+pub struct Pin { pub track: footage::Track, pub to: usize, pub corners: bool }
 pub struct Duck { pub by: usize, pub db: f64, pub attack: f64, pub release: f64 }
 
 pub struct Clip {
@@ -447,6 +451,9 @@ pub struct Clip {
     pub is_matte: bool,
     pub transition: Option<Transition>,
     pub duck: Option<Duck>,
+    pub pin: Option<Pin>,
+    /// The way from a picture of the video to its steady place, by video frame.
+    pub steady: Option<Vec<crate::fx::M3>>,
 }
 
 impl Clip {
@@ -646,16 +653,12 @@ fn effect(r: &mut Reader, path: &str, v: &Value) -> Option<Fx> {
                 _ => false,
             })
         });
-        let turn = |i: usize| {
-            let [a, b, c] = [corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4]];
-            (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
-        };
-        if !ok || (0..4).any(|i| turn(i) <= 0.0) {
+        if !ok || (0..4).any(|i| footage::turn(&corners, i) <= 0.0) {
             r.bad(&format!("{path}.corners"), "expected four [x,y] corners of a convex shape: top left, top right, bottom right, bottom left");
             return None;
         }
     }
-    Some(Fx { kind: kind.into(), p, lut, corners })
+    Some(Fx { kind: kind.into(), p, lut, corners, plate: None })
 }
 
 /// `set` holds dotted overrides such as `media.title.text=Hi` or `clips.hero.opacity=0.5`.
@@ -781,7 +784,7 @@ pub fn load(file: &Path, sets: &[String], stack: &[PathBuf]) -> Result<Film, Vec
         let parent = if p.get("parent").is_some() { find(&mut r, &at("parent"), p.s("parent")) } else { None };
         let fx = p.any("effects").and_then(Value::as_array).cloned().unwrap_or_default();
         if fx.len() > 16 { r.bad(&at("effects"), "at most 16 effects") }
-        let effects = fx.iter().take(16).enumerate().filter_map(|(j, e)| effect(&mut r, &at(&format!("effects[{j}]")), e)).collect();
+        let mut effects: Vec<Fx> = fx.iter().take(16).enumerate().filter_map(|(j, e)| effect(&mut r, &at(&format!("effects[{j}]")), e)).collect();
         let clip_ix = |r: &mut Reader, path: String, v: &Value| {
             let name = v.as_str().unwrap_or("");
             let ix = ids.iter().position(|n| *n == name && !n.is_empty()).filter(|ix| *ix != i);
@@ -793,6 +796,34 @@ pub fn load(file: &Path, sets: &[String], stack: &[PathBuf]) -> Result<Film, Vec
                 if !names.contains(&k.as_str()) { r.bad(&at(&format!("{field}.{k}")), format!("unknown field; use {}", names.join(", "))) }
             }
         };
+        for (j, e) in effects.iter_mut().enumerate().filter(|(_, e)| e.kind == "difference_key") {
+            e.plate = clip_ix(&mut r, at(&format!("effects[{j}].plate")), &json!(e.p.s("plate")));
+        }
+        let follow = |r: &mut Reader, path: String, name: &str| {
+            let f = r.file(&path, name);
+            if !f.is_file() { return None }
+            footage::Track::load(&f).map_err(|e| r.bad(&path, e)).ok()
+        };
+        let mut pin = None;
+        if let Some(v) = p.any("pin") {
+            let q = r.props("pin", &at("pin"), v);
+            let to = clip_ix(&mut r, at("pin.to"), &json!(q.s("to")));
+            if let (Some(to), Some(track)) = (to, follow(&mut r, at("pin.track"), q.s("track"))) { pin = Some(Pin { track, to, corners: q.b("corners") }) }
+        }
+        let mut steady = None;
+        if let Some(v) = p.any("stabilize") {
+            let q = r.props("stabilize", &at("stabilize"), v);
+            match (list.get(src).map(|m| &m.body), follow(&mut r, at("stabilize.track"), q.s("track"))) {
+                (Some(Body::Video(v)), Some(t)) => if t.size != [v.w, v.h] { r.bad(&at("stabilize.track"), "this track belongs to a video of another size") } else {
+                    let from = p.n("in", 0.0);
+                    let ends = (0..=64).map(|i| v.number(from + speed.integral(dur * i as f64 / 64.0)) as usize);
+                    let used = [ends.clone().min().unwrap_or(0), ends.max().unwrap_or(0)];
+                    steady = Some(footage::steady(&t, used, q.n("smooth", 0.0) / r.fps * v.fps, q.n("max_zoom", 0.0), q.b("lock")));
+                },
+                (Some(Body::Video(_)), None) => {}
+                _ => r.bad(&at("stabilize"), "only a video clip can be stabilized"),
+            }
+        }
         let mut matte = None;
         if let Some(m) = p.any("matte") {
             only(&mut r, "matte", m, &["clip", "mode", "invert"]);
@@ -829,10 +860,19 @@ pub fn load(file: &Path, sets: &[String], stack: &[PathBuf]) -> Result<Film, Vec
         }
         clips.push(Clip {
             id: ids[i].into(), src, track: p.n("track", 0.0) as i64, at: start, dur, from: p.n("in", 0.0),
-            speed, rect, transform, parent, effects, matte, is_matte: false, transition, duck, p,
+            speed, rect, transform, parent, effects, matte, is_matte: false, transition, duck, pin, steady, p,
         });
     }
     r.origin = 0.0;
+    for c in &clips {
+        let Some(pin) = &c.pin else { continue };
+        let path = format!("clips.{}.pin", c.id);
+        match list.get(clips.get(pin.to).map_or(0, |t| t.src)).map(|m| &m.body) {
+            Some(Body::Video(v)) if pin.track.size == [v.w, v.h] => {}
+            Some(Body::Video(_)) => r.bad(&path, "this track belongs to a video of another size"),
+            _ => r.bad(&path, "to must name a video clip"),
+        }
+    }
     for i in 0..clips.len() {
         if let Some(m) = clips[i].matte.as_ref().map(|m| m.clip).filter(|m| *m < clips.len()) {
             if clips[m].matte.is_some() { r.bad(&format!("clips.{}.matte", clips[i].id), "a matte clip cannot have a matte itself") }

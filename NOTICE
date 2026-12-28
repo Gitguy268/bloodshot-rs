@@ -19,6 +19,9 @@ The fabric values in src/cloth.rs come from physika_fabrics.py in Physika
 which lists the measurements behind them. No other code of Physika is used.
 Its licence is in THIRD-PARTY.txt.
 
+The tracker follows Lucas and Kanade (1981), Shi and Tomasi (1994), RANSAC by
+Fischler and Bolles (1981) and Baker and Matthews (2004).
+
 The simulations follow published work: soft contacts in small steps by Erin
 Catto (Solver2D, Box2D), XPBD by Macklin and Mueller (2016), bending by Bergou
 et al. (2006), and FLIP, the pressure solve and the liquid surface by Zhu and

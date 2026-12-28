@@ -224,3 +224,84 @@ fn films_go_out_and_come_back_in() {
     assert!(near("x-f20.png", "y.png") < 1.5, "{}", near("x-f20.png", "y.png"));
     assert!(std::fs::read_dir(&d.0).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().starts_with(".bloodshot")));
 }
+
+/// A shaking camera in front of a wall of colored tiles, and a disc that crosses it. Every true position is known.
+#[test]
+fn footage_is_followed_steadied_and_cleaned() {
+    let d = Dir::new("footage");
+    let (w, h) = (640u32, 360u32);
+    let mut seed = 5u32;
+    let tiles: Vec<[u8; 3]> = (0..1000).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); let b = seed.to_be_bytes(); [60 + b[0] / 2, 60 + b[1] / 2, 60 + b[2] / 2] }).collect();
+    let picture: Vec<u8> = (0..w * h).flat_map(|i| tiles[(i / w / 18 * 36 + i % w / 18) as usize]).collect();
+    let mut e = png::Encoder::new(std::fs::File::create(d.0.join("wall.png")).unwrap(), w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.write_header().unwrap().write_image_data(&picture).unwrap();
+    let shake = |n: f64| [5.0 * (n * 1.7).sin() + 0.8 * n, 4.0 * (n * 1.3).sin(), 1.0 + 0.004 * n];
+    let keys = |k: usize| (0..30).map(|n| json!({"at": n, "value": shake(n as f64)[k] + if k == 2 { 0.2 } else { 0.0 }})).collect::<Vec<_>>();
+    let shot = |disc: bool| {
+        let mut clips = vec![json!({"id": "wall", "src": "wall", "at": 0, "duration": 30, "parent": "cam"})];
+        if disc { clips.push(json!({"id": "disc", "src": "disc", "track": 1, "at": 0, "duration": 30, "parent": "cam", "rect": [120, 140, 70, 70], "transform": {"tx": [{"at": 0, "value": 0}, {"at": 29, "value": 300}]}})) }
+        json!({"version": 1, "rate": 30, "size": [w, h], "media": {"wall": {"type": "image", "path": "wall.png"}, "disc": {"type": "gradient", "from": "#FFFFFF", "to": "#000000", "angle": 45}},
+            "groups": {"cam": {"transform": {"tx": keys(0), "ty": keys(1), "scale_x": keys(2), "scale_y": keys(2)}}}, "clips": clips}).to_string()
+    };
+    d.put("shot.json", shot(true));
+    d.put("empty.json", shot(false));
+    d.good(&["render", "shot.json", "-o", "shot.mp4"]);
+    d.good(&["render", "empty.json", "-o", "empty.mp4"]);
+    // Where a point of the wall is in frame n.
+    let place = |p: [f64; 2], n: f64| { let [x, y, k] = shake(n); let k = k + 0.2; [(p[0] - 320.0) * k + 320.0 + x, (p[1] - 180.0) * k + 180.0 + y] };
+    let error = |file: &str, points: &dyn Fn(f64) -> Vec<[f64; 2]>| {
+        let t: Value = serde_json::from_slice(&d.read(file)).unwrap();
+        let start = points(10.0).into_iter().map(|p| place(p, 10.0)).collect::<Vec<_>>();
+        let mut worst = 0f64;
+        for (n, m) in t["way"].as_array().unwrap().iter().enumerate() {
+            let m: Vec<f64> = m.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            for (a, b) in start.iter().zip(points(n as f64)) {
+                let z = m[6] * a[0] + m[7] * a[1] + m[8];
+                let (x, y) = ((m[0] * a[0] + m[1] * a[1] + m[2]) / z, (m[3] * a[0] + m[4] * a[1] + m[5]) / z);
+                let b = place(b, n as f64);
+                worst = worst.max((x - b[0]).hypot(y - b[1]));
+            }
+        }
+        worst
+    };
+    let disc = |n: f64| { let x = 120.0 + 300.0 * n / 29.0; vec![[x, 140.0], [x + 70.0, 140.0], [x + 70.0, 210.0], [x, 210.0]] };
+    let q: Vec<f64> = disc(10.0).into_iter().flat_map(|p| place(p, 10.0)).collect();
+    let corners = q.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(",");
+    let v = d.good(&["track", "shot.mp4", "--at", "f10", "--box", &corners, "-o", "disc-track.json"]);
+    assert_eq!((v["frames"].as_u64(), v["lost"].as_array().map(Vec::len)), (Some(30), Some(0)), "{v}");
+    let e = error("disc-track.json", &disc);
+    assert!(e < 1.0, "the disc is off by {e} pixels");
+    d.good(&["track", "shot.mp4", "--at", "f10", "--hide", "disc-track.json", "-o", "cam.json"]);
+    let e = error("cam.json", &|_| vec![[60.0, 60.0], [580.0, 60.0], [580.0, 300.0], [60.0, 300.0]]);
+    assert!(e < 1.0, "the camera is off by {e} pixels");
+
+    let v = d.good(&["remove", "shot.mp4", "--track", "disc-track.json", "--camera", "cam.json", "-o", "clean.mp4"]);
+    assert!(v["guessed"].as_f64().unwrap() < 0.02, "{v}");
+    let video = |file: &str, more: Value| {
+        let mut c = json!({"id": "v", "src": "v", "at": 0, "duration": 30});
+        for (k, v) in more.as_object().unwrap() { c[k] = v.clone() }
+        json!({"version": 1, "rate": 30, "size": [w, h], "media": {"v": {"type": "video", "path": file}, "disc": {"type": "gradient", "from": "#FFFFFF", "to": "#000000", "angle": 45}}, "clips": [c]})
+    };
+    let still = |name: &str, film: Value, at: &str| { d.put("t.json", film.to_string()); d.good(&["still", "t.json", "--at", at, "-o", name]); pixels(d.read(name)) };
+    let (clean, empty, full) = (still("a.png", video("clean.mp4", json!({})), "20"), still("b.png", video("empty.mp4", json!({})), "20"), still("c.png", video("shot.mp4", json!({})), "20"));
+    assert!(difference(&clean, &empty) < 2.0 && difference(&full, &empty) > 2.0 * difference(&clean, &empty), "{} {}", difference(&clean, &empty), difference(&full, &empty));
+
+    // The same disc pinned on the clean shot gives the first shot back.
+    let mut film = video("clean.mp4", json!({}));
+    film["clips"].as_array_mut().unwrap().push(json!({"id": "disc", "src": "disc", "track": 1, "at": 0, "duration": 30, "rect": [100, 100, 70, 70], "pin": {"track": "disc-track.json", "to": "v", "corners": true}}));
+    let back = still("d.png", film, "20");
+    assert!(difference(&back, &full) < 2.0, "{}", difference(&back, &full));
+
+    // On a tripod, frames far apart look alike.
+    let lock = |at: &str| still("e.png", video("empty.mp4", json!({"stabilize": {"track": "cam.json", "lock": true, "max_zoom": 1.5}})), at);
+    let (a, b) = (lock("3"), lock("26"));
+    let loose = difference(&still("f.png", video("empty.mp4", json!({})), "3"), &still("g.png", video("empty.mp4", json!({})), "26"));
+    assert!(difference(&a, &b) < loose / 2.0, "{} {loose}", difference(&a, &b));
+
+    d.bad(&["track", "shot.mp4", "--box", "5,5,2,2"], "at least 4 pixels");
+    d.bad(&["track", "shot.mp4", "--at", "f500"], "no frame 500");
+    d.bad(&["remove", "shot.mp4", "--track", "cam.json"], "track of an object");
+    d.bad(&["remove", "shot.mp4", "--track", "disc-track.json", "-o", "shot.mp4"], "replace the video");
+    d.bad(&["render", "shot.json", "--grow", "3"], "belongs to track and remove");
+}

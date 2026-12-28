@@ -409,6 +409,8 @@ pub enum Paint<'a> {
     Radial(Mat, Px, Px),
     /// Maps a pixel to image pixels; the levels come from `mips`.
     Image(&'a [Plane], Mat),
+    /// The same through a perspective map.
+    Warp(&'a [Plane], crate::fx::M3),
 }
 
 fn blend_channel(mode: u8, b: f32, s: f32) -> f32 {
@@ -465,6 +467,24 @@ pub fn paint(dst: &mut Plane, m: &Mask, p: &Paint, opacity: f32, mode: u8) {
                     };
                     let (i, f) = (shrink as usize, shrink.fract());
                     if f == 0.0 { get(i) } else { mix(get(i), get(i + 1), f) }
+                }
+                Paint::Warp(l, m) => {
+                    let [u, v, w] = crate::fx::mul3(m, [at[0], at[1], 1.0]);
+                    if w <= 1e-9 { continue }
+                    let q = [u / w, v / w];
+                    // How far one pixel here reaches in the picture, along x and along y.
+                    let step = |k: usize| ((m[k][0] - q[k] * m[2][0]) / w).hypot((m[k][1] - q[k] * m[2][1]) / w);
+                    // Soft over one pixel at the edge of the picture, nothing beyond it.
+                    let edge = q[0].min(l[0].w as f64 - q[0]) / step(0).max(1e-9);
+                    let edge = edge.min(q[1].min(l[0].h as f64 - q[1]) / step(1).max(1e-9)) + 0.5;
+                    if edge <= 0.0 { continue }
+                    let shrink = (step(0).max(step(1)).max(1.0).log2() as f32).min(l.len() as f32 - 1.0);
+                    let get = |i: usize| {
+                        let s = 0.5f64.powi(i as i32);
+                        l[i].cubic((q[0] * s - 0.5) as f32, (q[1] * s - 0.5) as f32)
+                    };
+                    let (i, f) = (shrink as usize, shrink.fract());
+                    scale(if f == 0.0 { get(i) } else { mix(get(i), get(i + 1), f) }, edge.min(1.0) as f32)
                 }
             };
             *d = blend(mode, scale(ink, c), *d);
