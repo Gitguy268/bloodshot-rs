@@ -84,7 +84,7 @@ impl Drop for Stream {
     }
 }
 
-pub struct Video { file: PathBuf, pub w: usize, pub h: usize, fps: f64, pub seconds: f64, film: f64, s: Mutex<Stream> }
+pub struct Video { pub file: PathBuf, pub w: usize, pub h: usize, pub fps: f64, pub seconds: f64, film: f64, s: Mutex<Stream> }
 
 /// Frames kept around, so threads that render neighboring frames share one decoder.
 const KEEP: usize = 32;
@@ -103,9 +103,38 @@ impl Video {
         Ok(Video { file: file.into(), w, h, fps, seconds, film, s: Mutex::default() })
     }
 
+    fn start(&self, from: i64, size: [usize; 2], format: &str) -> Result<(Child, ChildStdout), String> {
+        let mut c = ffmpeg();
+        if from > 0 { c.args(["-ss", &format!("{:.6}", (from as f64 - 0.5) / self.fps)]); }
+        input(&mut c, &self.file);
+        c.args(["-map", "0:v:0", "-vf", &format!("fps={},scale={}:{}", self.fps, size[0], size[1]), "-f", "rawvideo", "-pix_fmt", format, "-"]);
+        let mut child = c.stdout(Stdio::piped()).spawn().map_err(missing)?;
+        let out = child.stdout.take().ok_or("ffmpeg gave no output")?;
+        Ok((child, out))
+    }
+
+    /// Hands every frame from `from` up to `to` or the end to `f`, as `gray` or `rgba` bytes.
+    pub fn each(&self, from: i64, to: i64, size: [usize; 2], format: &str, mut f: impl FnMut(i64, &[u8]) -> Result<(), String>) -> Result<(), String> {
+        let mut s = Stream::default();
+        s.run = Some(self.start(from, size, format)?);
+        let mut buf = vec![0; size[0] * size[1] * if format == "gray" { 1 } else { 4 }];
+        for n in from..to {
+            let Some((_, out)) = &mut s.run else { break };
+            if out.read_exact(&mut buf).is_err() {
+                if n == 0 { return Err(format!("ffmpeg cannot decode {}", self.file.display())) }
+                break;
+            }
+            f(n, &buf)?;
+        }
+        Ok(())
+    }
+
+    /// The number of the picture that is shown at a source position in film frames.
+    pub fn number(&self, source: f64) -> f64 { (source / self.film * self.fps + 1e-6).floor().max(0.0) }
+
     /// The picture at a source position in film frames. Past either end it holds the last picture.
     pub fn frame(&self, source: f64) -> Result<Arc<Vec<u8>>, String> {
-        let mut want = (source / self.film * self.fps + 1e-6).floor().max(0.0) as i64;
+        let mut want = self.number(source) as i64;
         let mut s = self.s.lock().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..4 {
             if let Some(end) = s.end { want = want.min(end - 1).max(0) }
@@ -114,13 +143,7 @@ impl Video {
                 let end = s.end;
                 *s = Stream::default();
                 (s.end, s.next) = (end, (want - 12).max(0));
-                let mut c = ffmpeg();
-                if s.next > 0 { c.args(["-ss", &format!("{:.6}", (s.next as f64 - 0.5) / self.fps)]); }
-                input(&mut c, &self.file);
-                c.args(["-map", "0:v:0", "-vf", &format!("fps={},scale={}:{}", self.fps, self.w, self.h), "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
-                let mut child = c.stdout(Stdio::piped()).spawn().map_err(missing)?;
-                let out = child.stdout.take().ok_or("ffmpeg gave no output")?;
-                s.run = Some((child, out));
+                s.run = Some(self.start(s.next, [self.w, self.h], "rgba")?);
             }
             while s.next <= want {
                 let mut buf = vec![0; self.w * self.h * 4];

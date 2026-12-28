@@ -19,6 +19,7 @@ fn words(r: &Renderer, film: &Film, n: f64) -> Vec<Words> {
             _ => continue,
         };
         let (pose, opacity) = r.pose(i, None, n);
+        let pin = r.pinned(i, n, n);
         if opacity < 0.5 { continue }
         let z = m.p.n("size", 0.0);
         let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
@@ -26,6 +27,7 @@ fn words(r: &Renderer, film: &Film, n: f64) -> Vec<Words> {
             let Some(k) = face.ink(&l, z) else { continue };
             for (x, y) in [(k[0], k[1]), (k[2], k[1]), (k[0], k[3]), (k[2], k[3])] {
                 let p = pose.at([at[0] + x, at[1] + y]);
+                let p = pin.map_or(p, |m| crate::footage::at(&m, p));
                 b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
             }
         }
@@ -184,10 +186,10 @@ pub fn run(film: &Film, threads: usize) -> Result<Value, String> {
 }
 
 /// Tiles with their frame numbers, at most 1600 pixels wide.
-pub fn sheet(film: &Film, shots: &[(usize, Plane)]) -> Plane {
-    let cols = (shots.len() as f64 * film.size[1] as f64 / film.size[0] as f64 * 1.6).sqrt().ceil().clamp(1.0, shots.len() as f64) as usize;
-    let w = (1600 / cols - 8).min(film.size[0]);
-    let h = w * film.size[1] / film.size[0];
+pub fn sheet(film: [usize; 2], rate: f64, shots: &[(usize, Plane)]) -> Plane {
+    let cols = (shots.len() as f64 * film[1] as f64 / film[0] as f64 * 1.6).sqrt().ceil().clamp(1.0, shots.len() as f64) as usize;
+    let w = (1600 / cols - 8).min(film[0]);
+    let h = w * film[1] / film[0];
     let bar = 22;
     let mut out = Plane::new(cols * (w + 8) + 8, shots.len().div_ceil(cols) * (h + 8 + bar) + 8, [0.03, 0.03, 0.03, 1.0]);
     let face = text::Face::builtin();
@@ -199,7 +201,7 @@ pub fn sheet(film: &Film, shots: &[(usize, Plane)]) -> Plane {
         let tile = crate::draw::Outline::round_rect([x, y, w as f64, h as f64], 0.0);
         let Some(m) = crate::draw::fill(&tile.flatten(Mat::ID), size) else { continue };
         crate::draw::paint(&mut out, &m, &crate::draw::Paint::Image(&l, Mat::scale(1.0 / k, 1.0 / k).then(Mat::shift(-x, -y))), 1.0, 0);
-        let line = face.line(&format!("f{n}  {:.2}s", *n as f64 * film.fps.1 / film.fps.0), 15.0, 0.04);
+        let line = face.line(&format!("f{n}  {:.2}s", *n as f64 / rate), 15.0, 0.04);
         let ink: Vec<_> = line.glyphs.iter().flat_map(|g| { let (o, k) = face.outline(g.id, 15.0); o.flatten(Mat::shift(x + 2.0 + g.x, y + h as f64 + 17.0).then(k)) }).collect();
         if let Some(m) = crate::draw::fill(&ink, size) { crate::draw::paint(&mut out, &m, &crate::draw::Paint::Flat([0.8, 0.8, 0.8, 1.0]), 1.0, 0) }
     }

@@ -313,7 +313,7 @@ fn emulsion(x: f32, y: f32, seed: u32) -> [f32; 3] {
     std::array::from_fn(|k| ((1.0 - y) * ((1.0 - x) * a[k] + x * b[k]) + y * ((1.0 - x) * c[k] + x * d[k])) / norm)
 }
 
-type M3 = [[f64; 3]; 3];
+pub type M3 = [[f64; 3]; 3];
 pub fn mul3(m: &M3, v: [f64; 3]) -> [f64; 3] { m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]) }
 
 /// Gains in a cone space for a new white point; 6500 K without tint changes nothing.
@@ -442,7 +442,7 @@ impl Cube {
 }
 
 /// Homography from a rectangle to four corners, as rows.
-fn quad_map([x, y, w, h]: [f64; 4], q: [P2; 4]) -> M3 {
+pub fn quad_map([x, y, w, h]: [f64; 4], q: [P2; 4]) -> M3 {
     let [a, b, c, d] = q;
     let s = [0, 1].map(|k| a[k] - b[k] + c[k] - d[k]);
     let (u, v) = ([b[0] - c[0], b[1] - c[1]], [d[0] - c[0], d[1] - c[1]]);
@@ -725,6 +725,19 @@ pub fn apply(p: &mut Plane, fx: &Fx, t: f64, frame: i64, rect: [f64; 4], back: O
                 p.v[y * src.w + x] = scale(sum, c * 0.25);
             }
         }
+        "difference_key" => if let Some((plate, _)) = back {
+            let (tol, fe, k) = (f("tolerance"), f("feather"), f("strength"));
+            let off: Vec<f32> = p.v.iter().zip(&plate.v).map(|(a, b)| (0..3).map(|i| (srgb_encode(a[i].clamp(0.0, 1.0)) - srgb_encode(b[i].clamp(0.0, 1.0))).abs()).fold(0.0, f32::max)).collect();
+            let (w, h) = (p.w, p.h);
+            each(p, |x, y, c| {
+                if c[3] <= 0.0 { return c }
+                // The mean of nine pixels, so noise doesn't make holes.
+                let (mut sum, mut n) = (0.0, 0.0);
+                for j in y.saturating_sub(1)..(y + 2).min(h) { for i in x.saturating_sub(1)..(x + 2).min(w) { sum += off[j * w + i]; n += 1.0 } }
+                let c = scale(c, 1.0 - k * (1.0 - smooth(sum / n - tol, fe)));
+                if show { [c[3], c[3], c[3], 1.0] } else { c }
+            });
+        },
         "matte_cleanup" => { choke(p, f("choke")); feather(p, f("feather"), f("edge_protection")) }
         "light_wrap" => if let Some((back, pose)) = back {
             light_wrap(p, f("strength"), f("radius"), f("edge_width"), f("bias"), o.b("only_lighten"), show, back, pose);

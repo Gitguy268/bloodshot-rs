@@ -39,6 +39,8 @@ bloodshot-rs still film.json --sheet 12 -o sheet.png  # twelve frames on one pag
 bloodshot-rs still film.json --at 45,1.5s,@hit        # single frames
 bloodshot-rs render film.json -o film.mp4             # or .mov .gif .wav, or numbered .png
 bloodshot-rs model film.json -o scene.glb             # the 3D objects as a file
+bloodshot-rs track shot.mp4 --at 1s --box 300,200,90,60 -o sign.json   # follow something
+bloodshot-rs remove shot.mp4 --track sign.json -o clean.mp4            # take it out
 ```
 
 Except for `schema`, every command prints one line of JSON. Add `--set media.title.text=Hello` to try a value without editing the file, or `--draft` for quick 3D. On Apple silicon the GPU traces the 3D; `--cpu` turns that off.
@@ -72,6 +74,7 @@ The format is Bloodshot's project JSON, version 1, with two source types added: 
 | Timeline | Clips, groups, nested films, keys, springs, speed ramps, markers, beats, transitions, motion blur |
 | Sources | Text, shapes, gradients, particles, images, video, captions, sound, synth, 3D |
 | Picture | Masks, mattes, 9 blend modes, 18 effects such as glow, grain, grading, LUTs and keying, all in linear light |
+| Footage | Follow a point, object, flat surface or the camera; pin clips to it, replace a screen, blur a number plate, steady a shaky shot, remove an object, put a title behind someone |
 | Sound | 14 kinds of notes, fades, pan, ducking, reverb, loudness by BS.1770-4, true-peak limit |
 | 3D | Lathe, sweep, extrude, text, booleans, OBJ, GLB and STL files; metal, glass, clearcoat, area lights, depth of field, noise filter, AgX |
 | Simulation | Falling, stacking and breaking objects, cloth with five fabrics, balloons, smoke, fire, water with floating objects |
@@ -81,7 +84,7 @@ The format is Bloodshot's project JSON, version 1, with two source types added: 
 <details>
 <summary>What it leaves out</summary>
 
-Bloodshot has a preview window, a live GPU renderer, tracking, characters, hair, weather and bridges to Godot and Blender. None of that is here. 3D uses the GPU on Apple silicon only. Linux and Windows trace on the CPU, so long shots are slow there. Text has kerning but no shaping, so Arabic, Hindi and similar scripts come out wrong, and `check` says so.
+Bloodshot has a preview window, a live GPU renderer, characters, hair, weather and bridges to Godot and Blender. None of that is here. 3D uses the GPU on Apple silicon only. Linux and Windows trace on the CPU, so long shots are slow there. Text has kerning but no shaping, so Arabic, Hindi and similar scripts come out wrong, and `check` says so.
 
 </details>
 
@@ -115,11 +118,15 @@ I haven't compared the speed with Bloodshot.
 | Bad files | Broken films, models, fonts, captions and pictures give an error. 36,000 random mutations of films and files caused no crash, nor did 1,400 of a film with every kind of simulation |
 | Falling and sliding | Free fall, bounce height and sliding distance match the formulas; a stack of ten boxes stands still for five seconds |
 | Cloth | A hanging sheet of 1 m stretches less than 2 cm, a draped one never enters the ball under it |
+| Tracking | On rendered shots with known motion: camera and objects within 0.6 pixels, 0.1 on average, a flat board in perspective within 0.3 (median, 5 at worst), a blank board within 0.6 (median, 18 at worst) |
+| Steadying | The jerk of a shaky camera drops from 11 to 0.03 pixels per frame |
 | Smoke and water | Light through even smoke fades as it should, within 1%. Water keeps its volume within 5% after eight seconds, and a ball of half its density floats about half under |
 
 The film with scaled text scores 0.94. Bloodshot enlarges finished letters and cuts them off at the frame edge; bloodshot-rs draws them sharp at their final size.
 
 The simulations are made for pictures, not for engineering. Cloth doesn't push objects back, cloths pass through each other, and cloth and water have no motion blur.
+
+`remove` can only show what other frames show. Behind something that never moves it has to guess, and it says how much it guessed. A tracker loses things that turn fast; it lists those frames instead of hiding them.
 
 Not tested: the GPU on anything but an M4, Intel Macs, Linux on ARM, and films longer than a minute. The 3D examples were compared with Bloodshot's recipes by eye only.
 

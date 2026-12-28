@@ -75,7 +75,7 @@ pub fn save_png(file: &Path, w: usize, h: usize, b: &[u8], alpha: bool) -> Resul
 }
 
 /// Deletes temporary files, also when a render fails.
-struct Temp(PathBuf);
+pub struct Temp(pub PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
 
 pub fn export(film: &Film, out: &Path, range: std::ops::Range<usize>, threads: usize, draft: bool) -> Result<serde_json::Value, String> {
@@ -136,4 +136,28 @@ pub fn export(film: &Film, out: &Path, range: std::ops::Range<usize>, threads: u
     }
     std::fs::rename(&part.0, out).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(report(level))
+}
+
+/// Writes `v` again as H.264 with its own sound; `make` hands over the frames as `rgba`.
+pub fn rewrite<T>(v: &crate::media::Video, out: &Path, make: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<T, String>) -> Result<T, String> {
+    if out.extension().is_none_or(|e| e != "mp4") { return Err("the output must end in .mp4".into()) }
+    if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))? }
+    let part = Temp(out.with_file_name(format!(".bloodshot-{}.mp4", std::process::id())));
+    let mut c = ffmpeg();
+    c.args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", v.w, v.h), "-framerate", &v.fps.to_string(), "-i", "pipe:0"]);
+    crate::media::input(&mut c, &v.file);
+    c.args(["-map", "0:v", "-map", "1:a?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-crf", "12", "-preset", "fast"]);
+    c.args(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]);
+    let mut name = std::ffi::OsString::from("file:");
+    name.push(&part.0);
+    let mut child = c.arg(name).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(missing)?;
+    let mut pipe = child.stdin.take().ok_or("ffmpeg takes no input")?;
+    let run = make(&mut |b| pipe.write_all(b).map_err(|_| String::new()));
+    drop(pipe);
+    if run.as_ref().is_err_and(|e| !e.is_empty()) { let _ = child.kill(); }
+    let end = child.wait_with_output().map_err(|e| e.to_string())?;
+    let run = run.map_err(|e| if e.is_empty() { format!("ffmpeg: {}", String::from_utf8_lossy(&end.stderr).trim()) } else { e })?;
+    if !end.status.success() { return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&end.stderr).trim())) }
+    std::fs::rename(&part.0, out).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(run)
 }

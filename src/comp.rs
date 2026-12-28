@@ -1,7 +1,7 @@
 //! Puts the clips of one frame together.
 use crate::draw::{self, Cmd, Mask, Mat, Outline, P2, Paint, Plane, Px, blend_mode, fill, mips, paint, premul, stroke};
 use crate::film::{Body, Clip, Film, Media, Props};
-use crate::{fx, media, text, three};
+use crate::{footage, fx, media, text, three};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -78,7 +78,7 @@ impl<'a> Renderer<'a> {
             };
             inner || (!matches!(m.body, Body::Scene(_)) && m.p.moves(s, e))
         };
-        shot.shift.contains_key(&i) || c.transform.moves(a, b) || c.p.moves(a, b) || c.effects.iter().any(|f| f.p.moves(a, b)) || gen_moves()
+        c.pin.is_some() || shot.shift.contains_key(&i) || c.transform.moves(a, b) || c.p.moves(a, b) || c.effects.iter().any(|f| f.p.moves(a, b)) || gen_moves()
             || c.matte.as_ref().is_some_and(|m| self.moves(m.clip, shot, from, to))
     }
 
@@ -211,6 +211,31 @@ impl<'a> Renderer<'a> {
         (m, o)
     }
 
+    /// Where a picture of w × h lands in the film, before the clip's transform.
+    fn fit(c: &Clip, w: f64, h: f64, t: f64) -> Mat {
+        let r = c.rect;
+        let (kx, ky) = (r[2] / w, r[3] / h);
+        let (kx, ky) = match c.p.s("fit") { "contain" => (kx.min(ky), kx.min(ky)), "cover" => (kx.max(ky), kx.max(ky)), _ => (kx, ky) };
+        let a = c.p.vec::<2>("fit_align", t - c.at).unwrap_or([0.5; 2]);
+        Mat([kx, 0.0, 0.0, ky, r[0] + (r[2] - w * kx) * a[0], r[1] + (r[3] - h * ky) * a[1]])
+    }
+
+    /// For a pinned clip, the way from its place on the key frame to where it is now.
+    pub fn pinned(&self, i: usize, t: f64, n: f64) -> Option<fx::M3> {
+        let c = &self.film.clips[i];
+        let pin = c.pin.as_ref()?;
+        let to = &self.film.clips[pin.to];
+        let Body::Video(v) = &self.media(to).body else { return None };
+        let full = |m: Mat| { let [a, b, c, d, e, f] = m.0; [[a, c, e], [b, d, f], [0.0, 0.0, 1.0]] };
+        // The video shows whole frames; only the shutter moves between them.
+        let shown = v.number(to.source(n));
+        let now = pin.track.at(shown + (to.source(t) - to.source(n)) / (self.film.fps.0 / self.film.fps.1) * v.fps);
+        let fit = full(Self::fit(to, v.w as f64, v.h as f64, n));
+        let start = if pin.corners { fx::quad_map(c.rect, pin.track.region) } else { fx::invert3(&fit) };
+        let calm = to.steady.as_ref().map_or(footage::ID, |s| s[(shown as usize).min(s.len() - 1)]);
+        Some([fit, calm, now, start].iter().fold(full(self.pose(pin.to, None, t).0), |a, b| footage::by(&a, b)))
+    }
+
     fn clip(&self, dst: &mut Plane, i: usize, inside: Option<usize>, t: f64, shot: &Shot) -> Result<(), String> {
         let c = &self.film.clips[i];
         let m = self.media(c);
@@ -243,8 +268,10 @@ impl<'a> Renderer<'a> {
         let area = Outline::round_rect(c.rect, 0.0);
         if matches!(m.body, Body::Adjustment) {
             let mut p = dst.clone();
-            self.effects(&mut p, c, l, shot.n, None);
-            let Some(mask) = fill(&area.flatten(pose), [dst.w, dst.h]) else { return Ok(()) };
+            self.effects(&mut p, c, l, shot, None)?;
+            let mut lines = area.flatten(pose);
+            if let Some(m) = self.pinned(i, t, shot.n) { for p in lines.iter_mut().flatten() { *p = footage::at(&m, *p) } }
+            let Some(mask) = fill(&lines, [dst.w, dst.h]) else { return Ok(()) };
             for (k, a) in mask.v.iter().enumerate() {
                 let k = (k / mask.w + mask.y) * dst.w + k % mask.w + mask.x;
                 dst.v[k] = draw::mix(dst.v[k], p.v[k], a * opacity * weight.as_ref().map_or(1.0, |w| w[k]));
@@ -252,7 +279,8 @@ impl<'a> Renderer<'a> {
             return Ok(());
         }
         let blank = || Plane::new(dst.w, dst.h, [0.0; 4]);
-        if c.effects.is_empty() {
+        let pinned = self.pinned(i, t, shot.n);
+        if c.effects.is_empty() && pinned.is_none() {
             let Some(w) = weight else { return self.draw(dst, i, t, pose, opacity, mode, shot) };
             let mut p = blank();
             self.draw(&mut p, i, t, pose, 1.0, 0, shot)?;
@@ -260,7 +288,7 @@ impl<'a> Renderer<'a> {
             flat(dst, &p, opacity, mode);
             return Ok(());
         }
-        let still = m.p.is_static() && c.effects.iter().all(|f| f.p.is_static() && !matches!(f.kind.as_str(), "film_grain" | "light_wrap"))
+        let still = m.p.is_static() && c.effects.iter().all(|f| f.p.is_static() && !matches!(f.kind.as_str(), "film_grain" | "light_wrap" | "difference_key"))
             && match &m.body {
                 Body::Solid | Body::Gradient | Body::Image(_) => true,
                 Body::Text(_, a, s) => [a, s].into_iter().flatten().all(Props::is_static),
@@ -268,15 +296,21 @@ impl<'a> Renderer<'a> {
                 _ => false,
             };
         let k = pose.0;
-        let levels = (1.0 / k[0].hypot(k[1]).min(k[2].hypot(k[3])).max(1e-3)).log2().ceil().max(0.0) as usize;
+        let levels = if pinned.is_some() { 6 } else { (1.0 / k[0].hypot(k[1]).min(k[2].hypot(k[3])).max(1e-3)).log2().ceil().max(0.0) as usize };
         let make = || -> Result<Vec<Plane>, String> {
             let mut p = blank();
             self.draw(&mut p, i, t, Mat::ID, 1.0, 0, shot)?;
-            self.effects(&mut p, c, l, shot.n, Some((dst, pose)));
+            self.effects(&mut p, c, l, shot, Some((dst, pose)))?;
             Ok(mips(p, if still { 6.min(if c.transform.is_static() && c.parent.is_none() { levels } else { 6 }) } else { levels }))
         };
         let layer = if still { self.remember(i, make)? } else { Arc::new(make()?) };
         let Some(inv) = pose.inverse() else { return Ok(()) };
+        if let Some(m) = pinned {
+            let mask = Mask { x: 0, y: 0, w: dst.w, h: dst.h, v: weight.unwrap_or_else(|| vec![1.0; dst.v.len()]) };
+            let [a, b, c, d, e, f] = inv.0;
+            paint(dst, &mask, &Paint::Warp(&layer, footage::by(&[[a, c, e], [b, d, f], [0.0, 0.0, 1.0]], &fx::invert3(&m))), opacity, mode);
+            return Ok(());
+        }
         if pose == Mat::ID && weight.is_none() { flat(dst, &layer[0], opacity, mode); return Ok(()) }
         let full = Outline::round_rect([0.0, 0.0, dst.w as f64, dst.h as f64], 0.0);
         let Some(mut mask) = fill(&full.flatten(pose), [dst.w, dst.h]) else { return Ok(()) };
@@ -287,8 +321,18 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    fn effects(&self, p: &mut Plane, c: &Clip, l: f64, n: f64, back: Option<(&Plane, Mat)>) {
-        for f in &c.effects { fx::apply(p, f, l, n as i64, c.rect, back) }
+    fn effects(&self, p: &mut Plane, c: &Clip, l: f64, shot: &Shot, back: Option<(&Plane, Mat)>) -> Result<(), String> {
+        for f in &c.effects {
+            let mut plate = None;
+            if let Some(k) = f.plate.filter(|k| self.film.clips[*k].live(shot.n)) {
+                let mut q = Plane::new(p.w, p.h, [0.0; 4]);
+                self.draw(&mut q, k, shot.n, Mat::ID, 1.0, 0, shot)?;
+                plate = Some(q);
+            }
+            let back = if f.kind == "difference_key" { plate.as_ref().map(|q| (q, Mat::ID)) } else { back };
+            fx::apply(p, f, l, shot.n as i64, c.rect, back);
+        }
+        Ok(())
     }
 
     /// Draws the source itself through `m`.
@@ -303,15 +347,20 @@ impl<'a> Renderer<'a> {
         let put = |dst: &mut Plane, mask: Option<Mask>, ink: &Paint, o: f32| if let Some(mask) = mask { paint(dst, &mask, ink, o * opacity, mode) };
         let picture = |dst: &mut Plane, l: &[Plane]| {
             let (w, h) = (l[0].w as f64, l[0].h as f64);
-            let (kx, ky) = (r[2] / w, r[3] / h);
-            let (kx, ky) = match c.p.s("fit") { "contain" => (kx.min(ky), kx.min(ky)), "cover" => (kx.max(ky), kx.max(ky)), _ => (kx, ky) };
-            let a = c.p.vec::<2>("fit_align", t - c.at).unwrap_or([0.5; 2]);
-            let (x, y) = (r[0] + (r[2] - w * kx) * a[0], r[1] + (r[3] - h * ky) * a[1]);
+            let fit = Self::fit(c, w, h, t);
+            let [kx, _, _, ky, x, y] = fit.0;
             let (x0, y0) = (x.max(r[0]), y.max(r[1]));
             let (x1, y1) = ((x + w * kx).min(r[0] + r[2]), (y + h * ky).min(r[1] + r[3]));
             let shape = Outline::round_rect([x0, y0, x1 - x0, y1 - y0], 0.0);
-            let Some(back) = m.then(Mat([kx, 0.0, 0.0, ky, x, y])).inverse() else { return };
-            put(dst, fill(&shape.flatten(m), size), &Paint::Image(l, back), 1.0);
+            let Some(back) = m.then(fit).inverse() else { return };
+            let ink = match (&media.body, &c.steady) {
+                (Body::Video(v), Some(calm)) => {
+                    let [a, b, c, d, e, f] = back.0;
+                    Paint::Warp(l, footage::by(&fx::invert3(&calm[(v.number(s) as usize).min(calm.len() - 1)]), &[[a, c, e], [b, d, f], [0.0, 0.0, 1.0]]))
+                }
+                _ => Paint::Image(l, back),
+            };
+            put(dst, fill(&shape.flatten(m), size), &ink, 1.0);
         };
         match &media.body {
             Body::Solid => {

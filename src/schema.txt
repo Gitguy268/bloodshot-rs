@@ -34,6 +34,8 @@ parent str ? ; group ID
 effects any ? ; list, applied in order before the transform. See topic effects.
 matte any ? ; {"clip": id, "mode": "alpha"|"luma", "invert": false}. The matte clip is hidden unless its matte_visible is true.
 matte_visible bool =false
+pin any ? ; follow something in a video, see topic pin
+stabilize any ? ; steady a video clip, see topic stabilize
 video bool =true
 audio bool =true
 gain_db -120..36 =0 k
@@ -44,6 +46,27 @@ reverb 0..1 =0 ; wet amount
 reverb_s 0.1..10 =1.6 ; decay time
 duck any ? ; {"by": clip id, "db": -9, "attack_ms": 20, "release_ms": 250}
 transition any ? ; {"type": "dissolve"|"push"|"wipe"|"zoom", "duration": time, "direction": "left"|"right"|"up"|"down"}. Plays over the start of this clip. Let the old clip on the next lower track run until it ends.
+
+## footage
+- track shot.mp4 --at 1.5s --box x,y,w,h -o sign.json   follows what is in the box from that frame to both ends. Pixels of the video. --box also takes four corners x,y,x,y,... clockwise from the top left. Without --box it follows the camera.
+- --model shift (a point), similar (move, turn, grow; default), plane (a flat surface in perspective; default for the camera). --hide other.json ignores an object that is in the way.
+- It also writes sign.png with the outline on nine frames. Look at it. "lost" lists frames where nothing was recognized, "score" runs to 1.
+- remove shot.mp4 --track sign.json -o clean.mp4   takes the object out and fills the hole from other frames. "guessed" is the share of the hole that no frame shows; when it is high, use --copy dx,dy to fill it with what is dx,dy pixels beside it. --grow 6 and --feather 6 set the edge. --camera cam.json skips the camera search.
+- Start on a frame where the thing is sharp, whole and near the middle of its path; box the thing itself and little around it. Faces and clothes are followed too, but less exactly than flat things.
+- Then use the files in a film: topics pin and stabilize. To put a title behind a person: the clean video, the title, and on top the original with difference_key and plate set to the clean clip.
+
+## pin
+- Moves a clip along with a track. Place the clip as it should look on the key frame of the track ("key"). Also works on an adjustment clip: pinned with a blur it hides a face or a number plate.
+track str ; file from: bloodshot-rs track
+to str ; ID of the clip that shows the tracked video
+corners bool =false ; stretch rect to the four corners of the tracked box, for example to replace a screen
+
+## stabilize
+- Needs a camera track of the video. Zooms in just enough to hide the edges.
+track str
+smooth time =1s ; longer is calmer
+max_zoom 1..2 =1.25 ; when more would be needed, it steadies less
+lock bool =false ; hold still like a tripod
 
 ## transform
 - Applied after the effects. Scale and rotation turn around the anchor (default: the middle of rect).
@@ -225,7 +248,7 @@ lufs -40..-6 ? ; normalize the mix to this loudness; -14 for web, -23 for broadc
 peak_db -12..0 =-1 ; true-peak limit, always on
 
 ## effects
-- blur directional_blur drop_shadow glow mask frame grade hsl_secondary lut invert chroma_key luma_key film_grain fractal_noise turbulent_displace corner_pin matte_cleanup light_wrap. Each has its own topic. At most 16 per clip. Distances are pixels.
+- blur directional_blur drop_shadow glow mask frame grade hsl_secondary lut invert chroma_key luma_key film_grain fractal_noise turbulent_displace corner_pin matte_cleanup light_wrap difference_key. Each has its own topic. At most 16 per clip. Distances are pixels.
 
 ## blur
 type tag
@@ -381,6 +404,15 @@ edge clamp|transparent =clamp
 type tag
 src vec4 -65536..65536 ? ; default the clip rect
 corners any ; [[x,y] top left, top right, bottom right, bottom left]
+
+## difference_key
+- Keeps what differs from another clip that shows the same shot without the subject. That clip must be on screen, with the same rect and fit. Parts of the subject with the color of the background become see-through.
+type tag
+plate str ; clip ID
+tolerance 0..1 =0.06 k
+feather 0..1 =0.08 k
+strength 0..1 =1 k
+matte bool =false
 
 ## matte_cleanup
 type tag
