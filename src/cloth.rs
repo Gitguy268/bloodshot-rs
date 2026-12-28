@@ -1,5 +1,6 @@
 //! Cloth: points held together by threads, moved in many small steps (XPBD). It bends around the rigid bodies,
 //! which don't feel it.
+#![allow(clippy::needless_range_loop)] // Points are numbers here.
 use crate::mesh::{Mesh, Tri, V3, add, cross, dot, len, mul, sub, unit};
 use crate::sim::{Piece, Pose, matrix, mix};
 use crate::trace::rows;

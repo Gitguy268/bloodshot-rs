@@ -172,9 +172,64 @@ pub struct Camera { pub eye: V3, pub right: V3, pub up: V3, pub ahead: V3, pub t
 /// Everything at one moment of the shutter.
 pub struct Moment { pub camera: Camera, pub places: Vec<Place>, pub lights: Vec<(Light, bool)>, pub sky: V3, pub sky_top: V3 }
 
+/// Smoke: density and heat on a grid, whose first cell has its middle at `lo`.
+pub struct Fog { pub lo: V3, pub s: f32, pub n: [usize; 3], pub v: Vec<[f32; 2]>, pub color: V3, /** Weight of density 1 a meter. */ pub thick: f32, pub fire: f32, /** At least the weight of the thickest spot. */ pub most: f32 }
+
+/// Light of hot gas, from dark red over orange to nearly white.
+fn flame(h: f32) -> V3 { let k = h * h; [k, k * (0.08 + 0.5 * h), k * (0.01 + 0.25 * k)] }
+
+impl Fog {
+    pub fn new(lo: V3, s: f32, n: [usize; 3], v: Vec<[f32; 2]>, color: V3, thick: f32, fire: f32) -> Fog {
+        let long = n.iter().max().map_or(1, |n| *n) as f32 * s;
+        let most = (v.iter().map(|v| v[0]).fold(0.0, f32::max) * thick).max(if fire > 0.0 { 24.0 / long } else { 1e-6 });
+        Fog { lo, s, n, v, color, thick, fire, most }
+    }
+    fn at(&self, p: V3) -> [f32; 2] {
+        let g: V3 = std::array::from_fn(|i| ((p[i] - self.lo[i]) / self.s).clamp(0.0, self.n[i] as f32 - 1.001));
+        let c = g.map(|v| v as usize);
+        let i = (c[2] * self.n[1] + c[1]) * self.n[0] + c[0];
+        std::array::from_fn(|a| {
+            let x = |i: usize| self.v[i][a] + (self.v[i + 1][a] - self.v[i][a]) * (g[0] - c[0] as f32);
+            let y = |i: usize| x(i) + (x(i + self.n[0]) - x(i)) * (g[1] - c[1] as f32);
+            y(i) + (y(i + self.n[0] * self.n[1]) - y(i)) * (g[2] - c[2] as f32)
+        })
+    }
+    /// Where a ray is inside the box.
+    fn span(&self, o: V3, d: V3, far: f32) -> [f32; 2] {
+        (0..3).fold([0.0, far], |s, i| {
+            let k = 1.0 / if d[i].abs() < 1e-12 { 1e-12 } else { d[i] };
+            let (a, b) = ((self.lo[i] - o[i]) * k, (self.lo[i] + (self.n[i] - 1) as f32 * self.s - o[i]) * k);
+            [s[0].max(a.min(b)), s[1].min(a.max(b))]
+        })
+    }
+    /// Follows a ray until it hits smoke, and collects the light of the flames on the way (delta tracking).
+    fn walk(&self, o: V3, d: V3, far: f32, roll: &mut u32) -> (Option<f32>, V3) {
+        let ([mut t, end], mut glow) = (self.span(o, d, far), [0.0; 3]);
+        for _ in 0..4096 {
+            t -= (1.0 - next(roll)).ln() / self.most;
+            if t >= end || t.is_nan() { break }
+            let [k, h] = self.at(add(o, mul(d, t)));
+            if self.fire > 0.0 { glow = add(glow, mul(flame(h), self.fire / self.most)) }
+            if next(roll) * self.most < k * self.thick { return (Some(t), glow) }
+        }
+        (None, glow)
+    }
+    /// Share of the light that gets through (ratio tracking).
+    fn through(&self, o: V3, d: V3, far: f32, roll: &mut u32) -> f32 {
+        let ([mut t, end], mut k) = (self.span(o, d, far), 1.0);
+        for _ in 0..4096 {
+            t -= (1.0 - next(roll)).ln() / self.most;
+            if t >= end || t.is_nan() || k < 1e-4 { break }
+            k *= 1.0 - self.at(add(o, mul(d, t)))[0] * self.thick / self.most;
+        }
+        k
+    }
+}
+fn next(roll: &mut u32) -> f32 { *roll = roll.wrapping_mul(747796405).wrapping_add(2891336453); (hash(*roll) >> 8) as f32 / 16777216.0 }
+
 pub struct World<'a> {
     pub geos: Vec<&'a Geo>, pub mats: Vec<Material>, pub objects: Vec<(usize, usize)>, pub moments: Vec<Moment>,
-    pub sky_visible: bool, pub bounces: usize, pub clamp: f32, pub seed: u32, tree: Option<Bvh>, pub glass: bool,
+    pub sky_visible: bool, pub bounces: usize, pub clamp: f32, pub seed: u32, tree: Option<Bvh>, pub glass: bool, pub fog: Option<Fog>,
 }
 
 #[derive(Clone, Copy)]
@@ -377,7 +432,7 @@ impl Light {
 pub struct Dot { c: V3, a: f32, albedo: V3, n: V3, p: V3, m1: f32, m2: f32 }
 
 impl<'a> World<'a> {
-    pub fn new(geos: Vec<&'a Geo>, mats: Vec<Material>, objects: Vec<(usize, usize)>, moments: Vec<Moment>, sky_visible: bool, bounces: usize, clamp: f32, seed: u32) -> Self {
+    pub fn new(geos: Vec<&'a Geo>, mats: Vec<Material>, objects: Vec<(usize, usize)>, moments: Vec<Moment>, sky_visible: bool, bounces: usize, clamp: f32, seed: u32, fog: Option<Fog>) -> Self {
         let boxes: Vec<Box3> = objects.iter().enumerate().map(|(i, (g, _))| {
             let b = geos[*g].bvh.all;
             moments.iter().fold(EMPTY, |a, m| (0..8).fold(a, |a, k| {
@@ -387,7 +442,7 @@ impl<'a> World<'a> {
             }))
         }).collect();
         let glass = objects.iter().any(|o| mats[o.1].glass > 0.0);
-        World { geos, mats, objects, moments, sky_visible, bounces, clamp, seed, tree: (!boxes.is_empty()).then(|| Bvh::new(&boxes)), glass }
+        World { geos, mats, objects, moments, sky_visible, bounces, clamp, seed, tree: (!boxes.is_empty()).then(|| Bvh::new(&boxes)), glass, fog }
     }
 
     fn cast(&self, m: &Moment, o: V3, d: V3, mut far: f32, any: bool) -> Option<Hit> {
@@ -420,7 +475,11 @@ impl<'a> World<'a> {
     }
 
     /// Light that gets through to `far`; clear glass tints it instead of blocking it.
-    fn clear(&self, m: &Moment, mut o: V3, d: V3, far: f32) -> V3 {
+    fn clear(&self, m: &Moment, o: V3, d: V3, far: f32, roll: &mut u32) -> V3 {
+        let k = self.open(m, o, d, far);
+        match &self.fog { Some(f) if k != [0.0; 3] => mul(k, f.through(o, d, far, roll)), _ => k }
+    }
+    fn open(&self, m: &Moment, mut o: V3, d: V3, far: f32) -> V3 {
         if !self.glass { return if self.cast(m, o, d, far, true).is_some() { [0.0; 3] } else { [1.0; 3] } }
         let (mut left, mut k) = (far, [1.0f32; 3]);
         for _ in 0..12 {
@@ -481,10 +540,42 @@ impl<'a> World<'a> {
             let fit = if self.clamp > 0.0 && depth > 0 && top > self.clamp { self.clamp / top } else { 1.0 };
             if top.is_finite() { sum = add(sum, mul(v, fit)) }
         };
+        // The way through smoke takes many random numbers, so they come from a stream of their own.
+        let mut roll = hash(dice.seed ^ dice.i.wrapping_mul(0x9e3779b1));
         for depth in 0..=self.bounces {
             let hit = self.cast(m, o, d, f32::MAX, false);
             let far = hit.map_or(f32::MAX, |h| h.t);
             let light = m.lights.iter().filter(|l| depth > 0 || l.1).filter_map(|l| Some((l.0.hit(o, d)?, &l.0))).filter(|l| l.0 < far || (hit.is_none() && l.0 == f32::MAX)).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some(fog) = &self.fog {
+                let (at, glow) = fog.walk(o, d, light.map_or(far, |l| l.0.min(far)), &mut roll);
+                if glow != [0.0; 3] { put(k, glow, depth); if depth == 0 && at.is_none() && hit.is_none() && light.is_none() && !self.sky_visible { solid = glow[0].min(1.0); break } }
+                if let Some(t) = at {
+                    let p = add(o, mul(d, t));
+                    // The filter goes by what is behind the smoke: smoke has no edges of its own.
+                    if let (0, Some(h)) = (depth, hit) {
+                        let (mat, (_, n, uv, local)) = (&self.mats[self.objects[h.obj].1], self.shape(m, &h));
+                        guide = (if mat.glass * (1.0 - mat.metal) > 0.5 { [1.0; 3] } else { self.color(mat, local, uv) }, if dot(n, d) > 0.0 { mul(n, -1.0) } else { n }, add(o, mul(d, h.t)));
+                    }
+                    if depth == self.bounces { break }
+                    k = std::array::from_fn(|i| k[i] * fog.color[i]);
+                    // Smoke scatters the same in all directions.
+                    let pdf = 0.25 / PI;
+                    let share = 1.0 / m.lights.len() as f32;
+                    let one = ((dice.two()[0] * m.lights.len() as f32) as usize).min(m.lights.len().max(1) - 1);
+                    if let Some((w, t, e, q)) = m.lights.get(one).and_then(|l| l.0.sample(p, dice.two())) {
+                        let q = q * share;
+                        let through = self.clear(m, p, w, if t == f32::MAX { t } else { t * 0.9999 }, &mut roll);
+                        put(k, std::array::from_fn(|i| pdf * e[i] * through[i] * q / (q * q + pdf * pdf)), depth.max(1));
+                    }
+                    (lit, twice) = (true, false);
+                    let u = dice.two();
+                    let z = 1.0 - 2.0 * u[0];
+                    let (sn, cs) = (TAU * u[1]).sin_cos();
+                    let r = (1.0 - z * z).max(0.0).sqrt();
+                    (o, d, last) = (p, [r * cs, r * sn, z], Some((pdf, share)));
+                    continue;
+                }
+            }
             if let Some((t, l)) = light {
                 let w = last.map_or(1.0, |(p, share)| { let q = l.pdf(o, d, t) * share; p * p / (p * p + q * q) });
                 if !twice { put(k, mul(l.radiance(), w), depth) }
@@ -550,7 +641,7 @@ impl<'a> World<'a> {
                     if b == [0.0; 3] { continue }
                     let q = q * share;
                     let weight = q / (q * q + pdf * pdf);
-                    let through = self.clear(m, start, w, if t == f32::MAX { t } else { t * 0.9999 - eps });
+                    let through = self.clear(m, start, w, if t == f32::MAX { t } else { t * 0.9999 - eps }, &mut roll);
                     put(k, std::array::from_fn(|i| b[i] * e[i] * through[i] * weight), depth);
                 }
                 (lit, twice) = (true, false);
@@ -696,7 +787,7 @@ mod tests {
             camera: Camera { eye: [0.0, 0.0, 5.0], right: one[0], up: one[1], ahead: [0.0, 0.0, -1.0], tan: 0.15, lens: 0.0, focus: 5.0 },
             places: vec![Place { m: one, at: [0.0; 3], inv: one }], lights, sky, sky_top: sky,
         };
-        let w = World::new(vec![&g], vec![mat], vec![(0, 0)], vec![m], true, 24, 0.0, 1);
+        let w = World::new(vec![&g], vec![mat], vec![(0, 0)], vec![m], true, 24, 0.0, 1, None);
         let p = w.finish(w.render(24, 24, 64, 4), 24, 24, 64, 0, 4);
         let s = p.v.iter().fold([0.0; 3], |a, c| add(a, [c[0], c[1], c[2]]));
         mul(s, 1.0 / p.v.len() as f32)
@@ -727,6 +818,23 @@ mod tests {
             println!("{name:12} {v:.4}");
             assert!((0.96..1.02).contains(&v), "{name}: {v}");
         }
+    }
+
+    #[test]
+    fn fog_dims_by_its_thickness() {
+        // Black fog, 2 m deep, in front of a white sky: exp(-0.6 * 2) of the light is left.
+        let fog = |thick: f32, color: V3| Fog::new([-1.0; 3], 0.5, [5; 3], vec![[1.0, 0.0]; 125], color, thick, 0.0);
+        let see = |f: Fog| {
+            let c = Camera { eye: [0.0, 0.0, 5.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], ahead: [0.0, 0.0, -1.0], tan: 0.01, lens: 0.0, focus: 1.0 };
+            let m = Moment { camera: c, places: vec![], lights: vec![], sky: [1.0; 3], sky_top: [1.0; 3] };
+            let w = World::new(vec![], vec![], vec![], vec![m], true, 200, 0.0, 1, Some(f));
+            w.render(16, 16, 64, 4).iter().map(|d| d.c[0]).sum::<f32>() / 256.0 / 64.0
+        };
+        let v = see(fog(0.6, [0.0; 3]));
+        assert!((v - (-1.2f32).exp()).abs() < 0.01, "{v}");
+        // White fog under an even white sky can't be seen.
+        let v = see(fog(3.0, [1.0; 3]));
+        assert!((v - 1.0).abs() < 0.01, "{v}");
     }
 
     #[test]

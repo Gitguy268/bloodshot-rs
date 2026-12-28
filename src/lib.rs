@@ -6,6 +6,7 @@ pub mod cloth;
 pub mod comp;
 pub mod draw;
 pub mod film;
+pub mod fluid;
 pub mod fx;
 pub mod media;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

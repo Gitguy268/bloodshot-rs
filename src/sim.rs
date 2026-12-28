@@ -2,6 +2,7 @@
 //! a contact is a point of one piece inside, or close to, the field of another.
 //! The whole run is kept, so a frame only looks up poses and stays independent of the frames before it.
 use crate::cloth::{Around, Cloth, State};
+use crate::fluid::{self, Fluid, Kept, Wall};
 use crate::mesh::{V3, add, cross, dot, len, lerp, mul, sub, unit};
 use crate::trace::rows;
 use std::collections::{HashMap, HashSet};
@@ -11,6 +12,8 @@ pub type Quat = [f32; 4];
 pub const RATE: usize = 240;
 const SUB: usize = 4;
 pub const MAX_PIECES: usize = 4000;
+/// Bytes a run may keep. After that everything stands still.
+const BUDGET: usize = 3 << 30;
 
 fn turn(q: Quat, v: V3) -> V3 { let u = [q[0], q[1], q[2]]; let t = mul(cross(u, v), 2.0); add(add(v, mul(t, q[3])), cross(u, t)) }
 fn back(q: Quat, v: V3) -> V3 { turn([-q[0], -q[1], -q[2], q[3]], v) }
@@ -209,7 +212,7 @@ fn points(m: &[[V3; 3]], cap: usize) -> Vec<V3> {
 }
 
 /// One solid part, described in the frame of its object.
-pub struct Piece { pub field: Field, pts: Vec<V3>, /** Radius of the points: balls are one thick point. */ thick: f32, pub lo: V3, pub hi: V3, pub mass: f32, com: V3, spread: [V3; 3], pub radius: f32, group: usize, pub friction: f32 }
+pub struct Piece { pub field: Field, pts: Vec<V3>, /** Radius of the points: balls are one thick point. */ thick: f32, pub lo: V3, pub hi: V3, pub mass: f32, volume: f32, com: V3, spread: [V3; 3], pub radius: f32, group: usize, pub friction: f32 }
 
 impl Piece {
     pub fn new(m: &[crate::mesh::Tri], field: Option<Field>, res: usize, cap: usize, shrink: f32, density: f32, group: usize) -> Piece {
@@ -218,7 +221,7 @@ impl Piece {
         let [lo, hi] = bounds(tris.iter().flatten().copied());
         let field = field.unwrap_or_else(|| Field::grid(&tris, res));
         let (pts, thick) = if let Field::Ball(c, r) = &field { (vec![*c], *r) } else { (points(&tris, cap).into_iter().map(|p| lerp(com, p, shrink)).collect(), 0.0) };
-        Piece { field, pts, thick, lo, hi, mass: v * density, com, spread: spread.map(|r| mul(r, density)), radius: len(sub(hi, lo)) / 2.0, group, friction: 0.0 }
+        Piece { field, pts, thick, lo, hi, mass: v * density, volume: v, com, spread: spread.map(|r| mul(r, density)), radius: len(sub(hi, lo)) / 2.0, group, friction: 0.0 }
     }
 }
 
@@ -262,18 +265,24 @@ struct Contact { a: usize, b: usize, key: u64, n: V3, t: [V3; 2], ra: V3, rb: V3
 
 struct Touch { a: usize, b: usize, key: u64, p: V3, n: V3, d: f32 }
 
-pub struct Sim { pub pieces: Vec<Piece>, pub groups: Vec<Group>, near: Vec<Vec<usize>>, anchored: Vec<bool>, pub gravity: V3, pub cloths: Vec<Cloth>, pub gust: f32 }
+pub struct Sim { pub pieces: Vec<Piece>, pub groups: Vec<Group>, near: Vec<Vec<usize>>, anchored: Vec<bool>, pub gravity: V3, pub cloths: Vec<Cloth>, pub gust: f32, pub fluids: Vec<Fluid> }
 
 /// What moves by keys: the pose of an object, and the wind, both at a second.
 pub struct Keys<'a> { pub pose: &'a dyn Fn(usize, f64) -> Pose, pub wind: &'a dyn Fn(f64) -> V3 }
 
+/// Two neighbors in a list of kept steps, and where `k` is between them.
+pub fn between<T>(list: &[T], k: f64) -> (&T, &T, f32) {
+    let i = (k as usize).min(list.len() - 1);
+    (&list[i], &list[(i + 1).min(list.len() - 1)], k.fract() as f32)
+}
+
 /// The part that moves on, with the poses of all pieces for every second step.
 #[derive(Default)]
-pub struct Run { cloths: Vec<State>, /** Points of all cloths, for every fourth step. */ pub points: Vec<Vec<Box<[V3]>>>, bodies: Vec<Body>, of: Vec<usize>, old: Vec<(u64, [f32; 3])>, step: usize, pub log: Vec<Box<[Pose]>> }
+pub struct Run { bytes: usize, full: bool,  fluids: Vec<fluid::State>, /** Every fluid, for every second step of it. */ pub kept: Vec<Vec<Kept>>, cloths: Vec<State>, /** Points of all cloths, for every fourth step. */ pub points: Vec<Vec<Box<[V3]>>>, bodies: Vec<Body>, of: Vec<usize>, old: Vec<(u64, [f32; 3])>, step: usize, pub log: Vec<Box<[Pose]>> }
 
 impl Sim {
     /// `anchor` says for every piece whether it stays in place when its fixed object breaks.
-    pub fn new(pieces: Vec<Piece>, groups: Vec<Group>, anchored: Vec<bool>, gravity: V3, cloths: Vec<Cloth>, gust: f32) -> Sim {
+    pub fn new(pieces: Vec<Piece>, groups: Vec<Group>, anchored: Vec<bool>, gravity: V3, cloths: Vec<Cloth>, gust: f32, fluids: Vec<Fluid>) -> Sim {
         let mut pieces = pieces;
         for p in &mut pieces { p.friction = groups[p.group].friction }
         let mut near = vec![vec![]; pieces.len()];
@@ -284,7 +293,7 @@ impl Sim {
             if (0..3).any(|i| p.lo[i] > q.hi[i] + gap || q.lo[i] > p.hi[i] + gap) { continue }
             if p.pts.iter().any(|v| q.field.at(*v).0 < gap) || q.pts.iter().any(|v| p.field.at(*v).0 < gap) { near[a].push(b); near[b].push(a) }
         } }
-        Sim { pieces, groups, near, anchored, gravity, cloths, gust }
+        Sim { pieces, groups, near, anchored, gravity, cloths, gust, fluids }
     }
 
     fn body(&self, pieces: Vec<usize>, pose: Pose, fixed: bool, held: bool) -> Body {
@@ -313,12 +322,23 @@ impl Sim {
             r.log.push(self.poses(r));
             r.cloths = self.cloths.iter().map(|c| c.start((keys.pose)(c.object, 0.0))).collect();
             r.points.push(r.cloths.iter().map(|c| c.x.clone().into()).collect());
+            r.fluids = self.fluids.iter().map(Fluid::start).collect();
+            r.kept.push(self.fluids.iter().zip(&r.fluids).map(|(f, s)| f.keep(s)).collect());
         }
-        while ((r.log.len() - 1) as f64) < t * RATE as f64 / 2.0 || !r.cloths.is_empty() && ((r.points.len() - 1) as f64) < t * RATE as f64 / 4.0 {
+        // Always one step further than `t`, so a frame sees the same whether or not later ones came first.
+        let behind = |n: usize, rate: usize| (n - 1) as f64 <= t * rate as f64;
+        while behind(r.log.len(), RATE / 2) || !r.cloths.is_empty() && behind(r.points.len(), RATE / 4) || !r.fluids.is_empty() && behind(r.kept.len(), fluid::RATE / 2) {
+            if r.bytes > BUDGET {
+                if !r.full { eprintln!("the simulation stops at {:.1} s: it needs more than 3 GB", r.step as f64 / RATE as f64); r.full = true }
+                break;
+            }
             self.step(r, keys);
             self.step(r, keys);
+            r.bytes += r.of.len() * size_of::<Pose>();
             r.log.push(self.poses(r));
-            if !r.cloths.is_empty() && r.step.is_multiple_of(4) { r.points.push(r.cloths.iter().map(|c| c.x.clone().into()).collect()) }
+            if !r.cloths.is_empty() && r.step.is_multiple_of(4) {
+                r.bytes += r.cloths.iter().map(|c| c.x.len() * 12).sum::<usize>();
+                r.points.push(r.cloths.iter().map(|c| c.x.clone().into()).collect()) }
         }
     }
 
@@ -425,7 +445,8 @@ impl Sim {
 
     fn step(&self, r: &mut Run, keys: &Keys) {
         let pose = keys.pose;
-        if self.cloths.is_empty() { return self.rigid(r, pose) }
+        if !self.fluids.is_empty() { self.float(r) }
+        if self.cloths.is_empty() { self.rigid(r, pose); return self.flow(r, keys) }
         let from = self.poses(r);
         self.rigid(r, pose);
         let moved: Vec<(Pose, Pose)> = from.iter().copied().zip(self.poses(r)).collect();
@@ -437,9 +458,66 @@ impl Sim {
         }).collect();
         let (h, now) = (1.0 / RATE as f32, (r.step - 1) as f64 / RATE as f64);
         let around = Around { now, h, gravity: self.gravity, wind: (keys.wind)(now), gust: self.gust, pieces: &self.pieces, moved: &moved, near: &near };
-        let mut jobs: Vec<_> = self.cloths.iter().zip(&mut r.cloths).map(|(c, s)| (c, s, (pose(c.object, now), pose(c.object, now + h as f64)))).collect();
-        if let [(c, s, p)] = &mut jobs[..] { return c.step(s, *p, &around) }
+        let jobs: Vec<_> = self.cloths.iter().zip(&mut r.cloths).map(|(c, s)| (c, s, (pose(c.object, now), pose(c.object, now + h as f64)))).collect();
         std::thread::scope(|t| for (c, s, p) in jobs { let a = &around; t.spawn(move || c.step(s, p, a)); });
+        self.flow(r, keys);
+    }
+
+    /// Moves smoke and liquid, which need fewer steps than the bodies.
+    fn flow(&self, r: &mut Run, keys: &Keys) {
+        let each = RATE / fluid::RATE;
+        if self.fluids.is_empty() || !r.step.is_multiple_of(each) { return }
+        let now = (r.step - each) as f64 / RATE as f64;
+        let poses = self.poses(r);
+        let walls: Vec<Wall> = self.pieces.iter().enumerate().map(|(i, p)| { let b = &r.bodies[r.of[i]]; Wall { field: &p.field, lo: p.lo, hi: p.hi, pose: poses[i], x: b.x, v: b.v, w: b.w } }).collect();
+        for (f, s) in self.fluids.iter().zip(&mut r.fluids) { f.step(s, now, self.gravity, (keys.wind)(now), &walls) }
+        if r.step.is_multiple_of(2 * each) { 
+            let new: Vec<Kept> = self.fluids.iter().zip(&r.fluids).map(|(f, s)| f.keep(s)).collect();
+            r.bytes += new.iter().map(|k| match k { Kept::Smoke { v, .. } => v.len() * 2, Kept::Drops(v) => v.len() * 6 }).sum::<usize>();
+            r.kept.push(new);
+        }
+    }
+
+    /// Lift and drag of the liquid on free bodies, judged by 26 points just outside each piece.
+    fn float(&self, r: &mut Run) {
+        let h = 1.0 / RATE as f32;
+        for (i, p) in self.pieces.iter().enumerate() {
+            let b = &mut r.bodies[r.of[i]];
+            if b.held { continue }
+            for (f, s) in self.fluids.iter().zip(&r.fluids).filter(|f| f.0.liquid) {
+                // Walls and bottom of the tank hold what is in it.
+                let (m, [lo, hi]) = (matrix(b.q), f.tank());
+                let c = add(b.x, rows(&m, sub(lerp(p.lo, p.hi, 0.5), b.com)));
+                if (0..3).all(|a| c[a] > lo[a] && c[a] < hi[a]) {
+                    for a in 0..3 {
+                        let e: f32 = (0..3).map(|j| m[a][j].abs() * (p.hi[j] - p.lo[j]) / 2.0).sum();
+                        let (low, high) = (lo[a] - c[a] + e, c[a] + e - hi[a]);
+                        if low > 0.0 { b.v[a] = b.v[a].max(low * 10.0) } else if high > 0.0 && a != 1 { b.v[a] = b.v[a].min(-high * 10.0) }
+                    }
+                }
+                let (mut wet, mut at, mut flow) = (0.0, [0.0; 3], [0.0; 3]);
+                for k in (0..27).filter(|k| *k != 13) {
+                    let d = unit([(k % 3) as f32 - 1.0, (k / 3 % 3) as f32 - 1.0, (k / 9) as f32 - 1.0]);
+                    let half = mul(sub(p.hi, p.lo), 0.5);
+                    let q = add(lerp(p.lo, p.hi, 0.5), std::array::from_fn(|a| d[a] * (half[a] + 1.8 * f.dx)));
+                    let q = add(b.x, turn(b.q, sub(q, b.com)));
+                    if let Some(v) = f.wet_at(s, q) { wet += 1.0; at = add(at, q); flow = add(flow, v) }
+                }
+                if wet == 0.0 { continue }
+                let share = wet / 26.0;
+                let arm = mul(sub(mul(at, 1.0 / wet), b.x), 0.5);
+                let water = 1000.0 * p.volume * share;
+                // Drag takes over the speed of the water within a time that grows with the size of the body.
+                let there = add(b.v, cross(b.w, arm));
+                let slow = (h * (2.0 + len(sub(there, mul(flow, 1.0 / wet))) / p.radius)).min(0.5);
+                let j = add(mul(self.gravity, -water * h), mul(sub(mul(flow, 1.0 / wet), there), water * slow));
+                // The water that moves along makes the body slower to move, for this force and for gravity alike.
+                let fall = mul(self.gravity, h);
+                b.v = add(b.v, sub(mul(add(mul(j, b.inv), fall), 1.0 / (1.0 + 0.5 * water * b.inv)), fall));
+                let l = back(b.q, cross(arm, j));
+                b.w = mul(add(b.w, rows(&m, rows(&b.inertia, mul(l, 0.6)))), 1.0 - 2.0 * share * h);
+            }
+        }
     }
 
     fn rigid(&self, r: &mut Run, pose: &dyn Fn(usize, f64) -> Pose) {

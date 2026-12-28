@@ -3,17 +3,20 @@ use crate::anim::Track;
 use crate::draw::Plane;
 use crate::film::{Props, Reader};
 use crate::mesh::{self, V3, add, cross, dot, len, mul, sub, unit};
-use crate::trace::{Camera, Dot, Geo, Light, Material, Moment, Place, World, agx, rows};
+use crate::trace::{Camera, Dot, Fog, Geo, Light, Material, Moment, Place, World, agx, rows};
 use serde_json::{Value, json};
 use crate::cloth::{self, Cloth};
+use crate::fluid::{Fluid, Kept};
 use crate::sim::{self, Field, Group, Keys, Piece, Pose, Run, Sim};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 struct Object { mesh: usize, mat: usize, p: Arc<Props>, scale: Track, name: String, /** Its place in the simulation. */ piece: Option<usize> }
 
+fn kept(run: &Run, t: f64) -> (&Vec<Kept>, &Vec<Kept>, f32) { sim::between(&run.kept, t * crate::fluid::RATE as f64 / 2.0) }
+
 /// A simulation, the objects behind its groups, and what has been computed so far.
-struct Physics { sim: Sim, keys: Vec<Arc<Props>>, fps: f64, run: Mutex<Run> }
+struct Physics { smoke: Option<Props>, sim: Sim, keys: Vec<Arc<Props>>, fps: f64, run: Mutex<Run> }
 
 impl Physics {
     /// Hands `f` the run, ready up to source frame `t`, and `t` in seconds.
@@ -26,18 +29,23 @@ impl Physics {
     /// Poses of all pieces.
     fn at(&self, p: &Props, t: f64) -> Vec<Pose> {
         self.with(p, t, |run, t| {
-            let k = t * sim::RATE as f64 / 2.0;
-            let (a, b) = (&run.log[k as usize], &run.log[(k as usize + 1).min(run.log.len() - 1)]);
-            a.iter().zip(b).map(|(a, b)| sim::mix(*a, *b, k.fract() as f32)).collect()
+            let (a, b, k) = sim::between(&run.log, t * sim::RATE as f64 / 2.0);
+            a.iter().zip(b).map(|(a, b)| sim::mix(*a, *b, k)).collect()
         })
     }
     /// Meshes of everything soft, in world space.
     fn soft(&self, p: &Props, t: f64) -> Vec<mesh::Mesh> {
         self.with(p, t, |run, t| {
-            let k = t * sim::RATE as f64 / 4.0;
-            let (a, b) = (&run.points[k as usize], &run.points[(k as usize + 1).min(run.points.len() - 1)]);
-            self.sim.cloths.iter().enumerate().map(|(i, c)| c.mesh(&a[i].iter().zip(&b[i]).map(|(a, b)| mesh::lerp(*a, *b, k.fract() as f32)).collect::<Vec<_>>())).collect()
+            let (a, b, k) = sim::between(&run.points, t * sim::RATE as f64 / 4.0);
+            self.sim.cloths.iter().enumerate().map(|(i, c)| c.mesh(&a[i].iter().zip(&b[i]).map(|(a, b)| mesh::lerp(*a, *b, k)).collect::<Vec<_>>()))
+                .chain(self.sim.fluids.iter().enumerate().filter(|f| f.1.liquid).map(|(i, f)| { let (a, b, k) = kept(run, t); f.skin(&a[i], &b[i], k) })).collect()
         })
+    }
+    fn fog(&self, p: &Props, t: f64) -> Option<Fog> {
+        let q = self.smoke.as_ref()?;
+        let i = self.sim.fluids.iter().position(|f| !f.liquid)?;
+        let (lo, s, n, v) = self.with(p, t, |run, t| { let (a, b, k) = kept(run, t); self.sim.fluids[i].cloud(&a[i], &b[i], k) });
+        (!v.is_empty()).then(|| Fog::new(lo, s, n, v, rgb(q.color("color")), q.f("density", t), q.f("fire", t)))
     }
 }
 
@@ -79,8 +87,12 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
     if lights.is_empty() && p.color("sky").is_none() && mats.iter().all(|m| m.glow == [0.0; 3]) { r.bad(path, "the scene is dark; add lights, sky or a material with emission") }
     let grey = mats.len();
     mats.push(material(r, "", &json!({})));
+    let pick = |r: &mut Reader, at: String, id: &str| names.iter().position(|n| n == id).unwrap_or_else(|| {
+        r.bad(&at, format!("unknown material \"{id}\"{}", crate::film::nearest(id, names.iter().map(String::as_str))));
+        grey
+    });
     let raw = list("objects");
-    if raw.is_empty() || raw.len() > 10000 { r.bad(&format!("{path}.objects"), "expected 1..10000 objects") }
+    if raw.is_empty() && p.any("smoke").is_none() && p.any("liquid").is_none() || raw.len() > 10000 { r.bad(&format!("{path}.objects"), "expected 1..10000 objects") }
     let (mut geos, mut seen, mut objects) = (vec![], Vec::<(Value, usize)>::new(), vec![]);
     let (mut pieces, mut groups, mut anchored, mut keys) = (vec![], vec![], vec![], vec![]);
     let (mut soft, mut cloths, mut points) = (Vec::<Object>::new(), vec![], 0);
@@ -93,10 +105,6 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
             geos.push(Geo::new(&mesh::build(r, &format!("{at}.mesh"), &shape)));
             seen.push((shape.clone(), geos.len() - 1));
             geos.len() - 1
-        });
-        let pick = |r: &mut Reader, at: String, id: &str| names.iter().position(|n| n == id).unwrap_or_else(|| {
-            r.bad(&at, format!("unknown material \"{id}\"{}", crate::film::nearest(id, names.iter().map(String::as_str))));
-            grey
         });
         let mat = if o.get("material").is_none() { grey } else { pick(r, format!("{at}.material"), o.s("material")) };
         let scale = r.scale(&format!("{at}.scale"), o.any("scale").unwrap_or(&json!(1)));
@@ -206,7 +214,35 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
         }
     }
     if geos.iter().map(|g| g.tris().len()).sum::<usize>() > mesh::MAX_TRIS { r.bad(path, "more than 5 million triangles") }
-    let physics = (!pieces.is_empty() || !cloths.is_empty()).then(|| Physics { sim: Sim::new(pieces, groups, anchored, p.v3("gravity", 0.0), cloths, p.f("gust", 0.0)), keys, fps: r.fps, run: Mutex::default() });
+    let mut fluids = vec![];
+    let mut smoke = None;
+    for topic in ["smoke", "liquid"] {
+        let Some(v) = p.any(topic) else { continue };
+        let at = format!("{path}.{topic}");
+        let q = r.props(topic, &at, v);
+        let mut f = Fluid::new(topic == "liquid", q.v3("pos", 0.0), q.v3("size", 0.0), q.n("cells", 0.0) as usize);
+        if f.cells() > crate::fluid::MAX_CELLS { r.bad(&at, "more than 6 million cells"); continue }
+        (f.fps, f.seed) = (r.fps, q.n("seed", 0.0) as u32);
+        let list = q.any("sources").and_then(Value::as_array).cloned().unwrap_or_default();
+        if list.len() > 100 { r.bad(&format!("{at}.sources"), "expected at most 100 sources") }
+        f.sources = list.iter().take(100).enumerate().map(|(i, s)| r.props("source", &format!("{at}.sources[{i}]"), s)).collect();
+        if f.liquid {
+            for (i, b) in q.any("fill").and_then(Value::as_array).into_iter().flatten().take(100).enumerate() {
+                let n: Vec<f32> = b.as_array().into_iter().flatten().filter_map(Value::as_f64).map(|v| v as f32).collect();
+                if n.len() != 6 || n[3..].iter().any(|v| *v <= 0.0) { r.bad(&format!("{at}.fill[{i}]"), "expected [x,y,z,width,height,depth]"); continue }
+                f.blocks.push([[n[0], n[1], n[2]], [n[3], n[4], n[5]]]);
+            }
+            if f.blocks.is_empty() && f.sources.is_empty() { r.bad(&at, "nothing to pour; add fill or sources") }
+            let mat = if q.get("material").is_none() { grey } else { pick(r, format!("{at}.material"), q.s("material")) };
+            soft.push(Object { mesh: cloths.len(), mat, p: Arc::new(r.props("object", "", &json!({"mesh": {"type": "box"}}))), scale: Track::constant(vec![1.0]), name: "liquid".into(), piece: None });
+        } else {
+            if f.sources.is_empty() { r.bad(&at, "add sources") }
+            (f.rise, f.fade, f.cool, f.swirl) = (q.f("rise", 0.0), q.f("fade", 0.0), q.f("cool", 0.0), q.f("swirl", 0.0));
+            smoke = Some(q);
+        }
+        fluids.push(f);
+    }
+    let physics = (!pieces.is_empty() || !cloths.is_empty() || !fluids.is_empty()).then(|| Physics { smoke, sim: Sim::new(pieces, groups, anchored, p.v3("gravity", 0.0), cloths, p.f("gust", 0.0), fluids), keys, fps: r.fps, run: Mutex::default() });
     Scene { camera, lights, mats, objects, geos, soft, physics, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: Default::default() }
 }
 
@@ -312,7 +348,7 @@ pub fn render(s: &Scene, p: &Props, t: f64, open: f64, size: [usize; 2], threads
         Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t, &poses)).chain(soft.iter().map(|_| still)).collect(), lights: s.lights.iter().map(|l| light(l, t)).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
     }).collect();
     let int = |f: &str| p.n(f, 0.0) as usize;
-    let w = World::new(geos, s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).chain(soft.iter().copied()).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32);
+    let w = World::new(geos, s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).chain(soft.iter().copied()).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32, s.physics.as_ref().and_then(|f| f.fog(p, t)));
     let (mut spp, mut denoise, mut k) = (int("spp"), int("denoise"), 1.0);
     if draft { (spp, denoise, k) = (spp.min(8), denoise.max(4), (size[0].max(size[1]) as f64 / 480.0).max(1.0)) }
     let [x, y] = size.map(|v| (v as f64 / k).round().max(1.0) as usize);
@@ -404,6 +440,31 @@ mod tests {
         let v = mesh::solid(&m[2]).0;
         assert!((v / (4.0 / 3.0 * std::f32::consts::PI * 0.064) - 1.0).abs() < 0.08, "{v}");
         assert!(p.soft(&none, 41.0).concat().iter().zip(&scene_again(&s, 41.0)).all(|(a, b)| a.p == b.p));
+    }
+    #[test]
+    fn water_settles_and_carries() {
+        let v = json!({"type": "scene3d", "camera": {"eye": [0, 1, 5]}, "sky": "#FFFFFF",
+            "liquid": {"pos": [0, 0.5, 0], "size": [1, 1, 1], "cells": 24, "fill": [[-0.25, 0.4, 0, 0.5, 0.8, 1]]},
+            "smoke": {"pos": [5, 1, 0], "size": [1, 2, 1], "cells": 24, "sources": [{"pos": [5, 0.3, 0], "radius": 0.15}]},
+            "objects": [{"mesh": {"type": "sphere", "radius": 0.18}, "pos": [0.2, 0.7, 0], "physics": {"density": 500}}]});
+        let mut r = Reader::bare();
+        let p = r.props("scene3d", "s", &v);
+        let s = parse(&mut r, "s", &p);
+        assert!(r.issues.is_empty(), "{:?}", r.issues);
+        let f = s.physics.as_ref().unwrap();
+        let m = &f.soft(&p, 480.0)[0];
+        // 0.4 m3 of water, and half a ball that pushes the level up.
+        let top = m.iter().flat_map(|t| t.p).filter(|q| q[0].abs() < 0.3 && q[2] > 0.3).map(|q| q[1]).fold(0.0, f32::max);
+        assert!((top - 0.41).abs() < 0.06, "{top}");
+        assert!((mesh::solid(m).0 - 0.41).abs() < 0.05, "{}", mesh::solid(m).0);
+        let ball = f.at(&p, 480.0)[0].0;
+        assert!((ball[1] - top).abs() < 0.07, "{ball:?} {top}");
+        // Smoke went up, and another run gives the same.
+        let fog = f.fog(&p, 60.0).unwrap();
+        let high = fog.v.iter().enumerate().filter(|v| v.1[0] > 0.05).map(|(i, _)| fog.lo[1] + (i / fog.n[0] % fog.n[1]) as f32 * fog.s).fold(0.0, f32::max);
+        assert!(high > 0.9, "{high}");
+        *f.run.lock().unwrap() = Run::default();
+        assert!(f.fog(&p, 60.0).unwrap().v == fog.v);
     }
     /// The same scene asked for one frame only.
     fn scene_again(s: &Scene, t: f64) -> mesh::Mesh {

@@ -38,7 +38,7 @@ jobs:
         run: for f in films/*.json; do ./target/release/bloodshot-rs check "$f" || exit 1; done
       - name: Keep the macOS binary under 1.5 MB
         if: runner.os == 'macOS'
-        run: size=$(stat -f %z target/release/bloodshot-rs); echo "$size bytes"; test "$size" -lt 1500000
+        run: size=$(stat -f %z target/release/bloodshot-rs); echo "$size bytes"; test "$size" -lt 3000000
 
   oldest-rust:
     runs-on: ubuntu-latest

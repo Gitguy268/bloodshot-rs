@@ -14,6 +14,16 @@ The path tracer follows published work: AgX by Troy Sobotka, spherical caps for
 visible normals by Dupuy and Benyoub (2023), and Owen-scrambled Sobol points by
 Laine and Karras (2011) and Burley (2020).
 
+The fabric values in src/cloth.rs come from physika_fabrics.py in Physika
+(https://github.com/voyager-so/physika), Copyright (c) 2026 Nullframe, Inc., MIT,
+which lists the measurements behind them. No other code of Physika is used.
+Its licence is in THIRD-PARTY.txt.
+
+The simulations follow published work: soft contacts in small steps by Erin
+Catto (Solver2D, Box2D), XPBD by Macklin and Mueller (2016), bending by Bergou
+et al. (2006), and FLIP, the pressure solve and the liquid surface by Zhu and
+Bridson (2005) and Bridson's "Fluid Simulation for Computer Graphics".
+
 Fonts, SIL Open Font License 1.1 (see fonts/OFL.txt)
 
   Anton              Copyright 2020 The Anton Project Authors   built in

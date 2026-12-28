@@ -23,7 +23,7 @@ pub const MAX_TRIS: usize = 5_000_000;
 fn tri(p: [V3; 3], uv: [[f32; 2]; 3]) -> Tri { Tri { p, n: [[0.0; 3]; 3], uv } }
 
 /// Corner normals, averaged over neighbors that meet at less than `crease` degrees.
-fn smooth(m: &mut Mesh, crease: f32) {
+pub fn smooth(m: &mut Mesh, crease: f32) {
     let key = |p: V3| p.map(|v| (v as f64 * 1e5).round() as i64);
     let face: Vec<V3> = m.iter().map(|t| cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]))).collect();
     let mut at: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(m.len());
@@ -438,7 +438,6 @@ impl Sdf {
             }
         }
     }
-    /// Surface nets, with every vertex pulled onto the surface.
     fn mesh(&self, cells: usize) -> Mesh {
         let [lo, hi] = self.bounds();
         let span = sub(hi, lo);
@@ -446,46 +445,54 @@ impl Sdf {
         let lo = lo.map(|v| v - 1.5 * s);
         let n = span.map(|v| (v / s).ceil() as usize + 4);
         let pos = |i: usize, j: usize, k: usize| add(lo, [i as f32 * s, j as f32 * s, k as f32 * s]);
-        let ix = |i: usize, j: usize, k: usize| (k * n[1] + j) * n[0] + i;
-        let mut d = vec![0f32; n[0] * n[1] * n[2]];
-        for k in 0..n[2] { for j in 0..n[1] { for i in 0..n[0] { d[ix(i, j, k)] = self.at(pos(i, j, k)) } } }
-        let mut at = vec![[0f32; 3]; d.len()];
-        for k in 0..n[2] - 1 { for j in 0..n[1] - 1 { for i in 0..n[0] - 1 {
-            let (mut sum, mut hits) = ([0.0; 3], 0.0);
-            for a in 0..8usize { for bit in [1, 2, 4] {
-                if a & bit != 0 { continue }
-                let c = |m: usize| (i + (m & 1), j + (m >> 1 & 1), k + (m >> 2));
-                let (p, q) = (c(a), c(a | bit));
-                let (u, v) = (d[ix(p.0, p.1, p.2)], d[ix(q.0, q.1, q.2)]);
-                if (u < 0.0) != (v < 0.0) { sum = add(sum, lerp(pos(p.0, p.1, p.2), pos(q.0, q.1, q.2), u / (u - v))); hits += 1.0 }
-            } }
-            if hits > 0.0 {
-                let mut p = mul(sum, 1.0 / hits);
-                let home = p;
-                for _ in 0..4 {
-                    let e = s * 0.01;
-                    let g: V3 = std::array::from_fn(|a| { let mut q = p; q[a] += e; let up = self.at(q); q[a] -= 2.0 * e; (up - self.at(q)) / (2.0 * e) });
-                    p = sub(p, mul(g, self.at(p) / dot(g, g).max(0.25)));
-                }
-                at[ix(i, j, k)] = if len(sub(p, home)) < s { p } else { home };
+        let mut d = Vec::with_capacity(n[0] * n[1] * n[2]);
+        for k in 0..n[2] { for j in 0..n[1] { for i in 0..n[0] { d.push(self.at(pos(i, j, k))) } } }
+        // Every vertex is pulled onto the surface.
+        nets(&d, n, lo, s, &|home| {
+            let mut p = home;
+            for _ in 0..4 {
+                let e = s * 0.01;
+                let g: V3 = std::array::from_fn(|a| { let mut q = p; q[a] += e; let up = self.at(q); q[a] -= 2.0 * e; (up - self.at(q)) / (2.0 * e) });
+                p = sub(p, mul(g, self.at(p) / dot(g, g).max(0.25)));
             }
-        } } }
-        let mut out = vec![];
-        for k in 1..n[2] - 1 { for j in 1..n[1] - 1 { for i in 1..n[0] - 1 {
-            let a = d[ix(i, j, k)];
-            for (axis, b) in [d[ix(i + 1, j, k)], d[ix(i, j + 1, k)], d[ix(i, j, k + 1)]].into_iter().enumerate() {
-                if (a < 0.0) == (b < 0.0) { continue }
-                let back = |u: usize, v: usize| match axis { 0 => at[ix(i, j - u, k - v)], 1 => at[ix(i - v, j, k - u)], _ => at[ix(i - u, j - v, k)] };
-                let mut q = [back(1, 1), back(0, 1), back(0, 0), back(1, 0)];
-                if a >= 0.0 { q.reverse() }
-                for t in [[0, 1, 2], [0, 2, 3]] {
-                    let p = t.map(|c| q[c]);
-                    if len(cross(sub(p[1], p[0]), sub(p[2], p[0]))) > 1e-16 { out.push(tri(p, p.map(|p| [p[0], p[1]]))) }
-                }
-            }
-        } } }
-        out
+            if len(sub(p, home)) < s { p } else { home }
+        })
     }
+}
+
+/// Surface nets: the surface where the values `d` on a grid change sign. `pull` may move each vertex.
+pub fn nets(d: &[f32], n: [usize; 3], lo: V3, s: f32, pull: &dyn Fn(V3) -> V3) -> Mesh {
+    let pos = |i: usize, j: usize, k: usize| add(lo, [i as f32 * s, j as f32 * s, k as f32 * s]);
+    let ix = |i: usize, j: usize, k: usize| (k * n[1] + j) * n[0] + i;
+    let mut at = vec![[0f32; 3]; d.len()];
+    for k in 0..n[2] - 1 { for j in 0..n[1] - 1 { for i in 0..n[0] - 1 {
+        let (mut sum, mut hits) = ([0.0; 3], 0.0);
+        for a in 0..8usize { for bit in [1, 2, 4] {
+            if a & bit != 0 { continue }
+            let c = |m: usize| (i + (m & 1), j + (m >> 1 & 1), k + (m >> 2));
+            let (p, q) = (c(a), c(a | bit));
+            let (u, v) = (d[ix(p.0, p.1, p.2)], d[ix(q.0, q.1, q.2)]);
+            if (u < 0.0) != (v < 0.0) { sum = add(sum, lerp(pos(p.0, p.1, p.2), pos(q.0, q.1, q.2), u / (u - v))); hits += 1.0 }
+        } }
+        if hits > 0.0 {
+            at[ix(i, j, k)] = pull(mul(sum, 1.0 / hits));
+        }
+    } } }
+    let mut out = vec![];
+    for k in 1..n[2] - 1 { for j in 1..n[1] - 1 { for i in 1..n[0] - 1 {
+        let a = d[ix(i, j, k)];
+        for (axis, b) in [d[ix(i + 1, j, k)], d[ix(i, j + 1, k)], d[ix(i, j, k + 1)]].into_iter().enumerate() {
+            if (a < 0.0) == (b < 0.0) { continue }
+            let back = |u: usize, v: usize| match axis { 0 => at[ix(i, j - u, k - v)], 1 => at[ix(i - v, j, k - u)], _ => at[ix(i - u, j - v, k)] };
+            let mut q = [back(1, 1), back(0, 1), back(0, 0), back(1, 0)];
+            if a >= 0.0 { q.reverse() }
+            for t in [[0, 1, 2], [0, 2, 3]] {
+                let p = t.map(|c| q[c]);
+                if len(cross(sub(p[1], p[0]), sub(p[2], p[0]))) > 1e-16 { out.push(tri(p, p.map(|p| [p[0], p[1]]))) }
+            }
+        }
+    } } }
+    out
 }
 
 fn obj(s: &str) -> Result<Mesh, String> {
