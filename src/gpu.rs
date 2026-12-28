@@ -133,10 +133,16 @@ impl Gpu {
 
     pub fn model(&self, geos: &[&Geo], mats: &[Material]) -> Result<Model, String> {
         let _pool = Pool::new();
-        let (mut meshes, mut first, mut all) = (vec![], vec![], Vec::<f32>::new());
+        let (mut meshes, mut first, mut count) = (vec![], vec![], 0);
+        const ONE: usize = size_of::<crate::mesh::Tri>();
+        let tris = self.empty(geos.iter().map(|g| g.tris().len()).sum::<usize>() * ONE)?;
         for g in geos {
-            first.push((all.len() / 24) as u32);
-            for t in g.tris() { all.extend(t.p.iter().chain(&t.n).flatten().chain(t.uv.iter().flatten())) }
+            // What the build needs only once goes away before the next mesh.
+            let _pool = Pool::new();
+            first.push(count as u32);
+            // SAFETY: the buffer was made for the triangles of all meshes together.
+            unsafe { msg![*mut crate::mesh::Tri; tris.0, "contents"].add(count).copy_from_nonoverlapping(g.tris().as_ptr(), g.tris().len()) }
+            count += g.tris().len();
             if g.tris().is_empty() { meshes.push(Own(NIL)); continue }
             let points: Vec<[[f32; 3]; 3]> = g.tris().iter().map(|t| t.p).collect();
             let points = self.buffer(&points)?;
@@ -157,7 +163,7 @@ impl Gpu {
                 [at, l[0].w as u32, l[0].h as u32]
             }));
         }
-        Ok(Model { meshes, tris: self.buffer(&all)?, first, images: self.buffer(&px)?, image })
+        Ok(Model { meshes, tris, first, images: self.buffer(&px)?, image })
     }
 
     /// Sums of `spp` paths per pixel. `objects` in the world must refer to the model's meshes.
@@ -208,12 +214,12 @@ impl Gpu {
         }
         for (m, i) in w.mats.iter().zip(&model.image) {
             for v in [m.color, m.color2, m.glow] { f3(&mut mats, v) }
-            mats.extend([m.scale, m.metal, m.rough, m.ior, m.glass, m.coat, m.coat_rough, m.bump].map(f32::to_bits));
+            mats.extend([m.scale, m.metal, m.rough, m.ior, m.glass, m.thin, m.coat, m.coat_rough, m.bump].map(f32::to_bits));
             mats.push(u32::from(m.pattern));
             mats.extend(i);
         }
         let out = self.empty(size[0] * size[1] * size_of::<Dot>())?;
-        let bufs = [self.buffer(&moments)?, self.buffer(&lights)?, self.buffer(&mats)?, self.buffer(&inst)?, self.buffer(w.fog.as_ref().map_or(&[][..], |f| &f.v))?];
+        let bufs = [self.buffer(&moments)?, self.buffer(&lights)?, self.buffer(&mats)?, self.buffer(&inst)?, self.buffer(w.fog.as_ref().map_or(&[][..], |f| &f.v))?, self.buffer(w.dome.as_ref().map_or(&[][..], |d| &d.v))?];
         // Short command buffers keep the screen smooth; the sums do not depend on how they are cut.
         static TURN: Mutex<()> = Mutex::new(());
         const PATHS: usize = 4 << 20;
@@ -229,12 +235,13 @@ impl Gpu {
                     Some(f) => { f3(&mut s, f.lo); s.push(f.s.to_bits()); s.extend(f.n.map(|n| n as u32)); s.extend([f.most, f.thick, f.fire].map(f32::to_bits)); f3(&mut s, f.color) }
                     None => s.extend([0; 13]),
                 }
+                s.extend(w.dome.as_ref().map_or([0; 2], |d| [d.w as u32, d.h as u32]));
                 let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
                 self.run(|c| {
                     let e = msg![Id; c, "computeCommandEncoder"];
                     msg![(); e, "setComputePipelineState:"; self.pipe.0 => Id];
                     msg![(); e, "setBytes:length:atIndex:"; s.as_ptr() => *const u32, s.len() * 4 => usize, 0 => usize];
-                    for (i, b) in [(1, &out), (4, &bufs[0]), (5, &bufs[1]), (6, &bufs[2]), (7, &bufs[3]), (8, &model.tris), (9, &self.lut), (10, &model.images), (11, &bufs[4])] {
+                    for (i, b) in [(1, &out), (4, &bufs[0]), (5, &bufs[1]), (6, &bufs[2]), (7, &bufs[3]), (8, &model.tris), (9, &self.lut), (10, &model.images), (11, &bufs[4]), (12, &bufs[5])] {
                         msg![(); e, "setBuffer:offset:atIndex:"; b.0 => Id, 0 => usize, i => usize];
                     }
                     for i in 0..2 { msg![(); e, "setAccelerationStructure:atBufferIndex:"; trees[i.min(trees.len() - 1)].0 => Id, 2 + i => usize] }

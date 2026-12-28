@@ -1,6 +1,6 @@
 ---
 name: bloodshot-rs
-description: Make short films, title cards, motion graphics, captions, titles that stick to things in existing video, product shots and simple 3D scenes as MP4, MOV, GIF or PNG by writing one JSON file and rendering it with the bloodshot-rs command. Use when the user asks for a video, animation, intro, lower third, animated chart or text, sound-synced motion, a rendered 3D object, or things that fall, break, burn, flow or blow in the wind.
+description: Make short films, title cards, motion graphics, captions, titles that stick to things in existing video, product shots and simple 3D scenes as MP4, MOV, GIF or PNG by writing one JSON file and rendering it with the bloodshot-rs command. Use when the user asks for a video, animation, intro, lower third, animated chart or text, sound-synced motion, a rendered 3D object or landscape, a walking or talking character, or things that fall, break, burn, flow or blow in the wind.
 ---
 
 # bloodshot-rs
@@ -35,4 +35,6 @@ Try a value without editing: `--set media.title.size=120`, or `--set 'clips.titl
 - 3D: read `schema scene3d`, `camera`, `light`, `material`, `object`, `mesh`. Work with `--draft` and raise `spp` last. A 720p frame with 64 samples takes about 1 second on an M4, which uses the GPU, and about 13 seconds on its CPU. The answer says which one ran in `3d`; other computers always use the CPU. Without `sky_visible` the background is transparent, so put a clip below it.
 - Existing video: read `schema footage`. `track` follows something, `remove` takes it out, clips can be pinned to it, and shaky shots can be steadied. Look at the picture that `track` writes before you use the track.
 - Simulation: `schema physics` makes objects fall, collide and break, `cloth` makes them drape, blow or inflate, `smoke` and `liquid` belong to the scene. Use real sizes in meters. Find the timing with `--draft` stills; cells and pieces cost the most time.
+- Outside: `sun` gives sky and light for any hour, with `sky_visible` true. Mesh types `ocean` and `tree`, and `hair` on any object for grass and fur. `wind` moves all of them. Give leaves, grass and paper some `translucency`.
+- People: mesh type `figure`, or your own rigged .glb, with `motion`: walk, run, sit, `reach`, `look`, `speech` for lip sync, `bvh` for motion capture. Read `schema figure` and `schema motion`. Key `rot` to let someone walk a curve, `speed` to let them stop.
 - `model film.json -o out.glb` saves the 3D objects for other programs.

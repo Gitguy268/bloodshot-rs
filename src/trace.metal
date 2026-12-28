@@ -4,10 +4,10 @@
 using namespace metal;
 using namespace raytracing;
 
-struct Params { uint w, h, row, first, count, moments, lights, bounces, seed, sky_visible, glass; float clamp; packed_float3 fog_lo; float fog_s; packed_uint3 fog_n; float most, thick, fire; packed_float3 fog_color; };
+struct Params { uint w, h, row, first, count, moments, lights, bounces, seed, sky_visible, glass; float clamp; packed_float3 fog_lo; float fog_s; packed_uint3 fog_n; float most, thick, fire; packed_float3 fog_color; uint dome_w, dome_h; };
 struct Moment { packed_float3 eye, right, up, ahead, sky, sky_top; float tan, lens, focus; };
 struct Light { packed_float3 at, a, b, n, e; float r; uint kind, visible; };
-struct Material { packed_float3 color, color2, glow; float scale, metal, rough, ior, glass, coat, coat_rough, bump; uint pattern, image, w, h; };
+struct Material { packed_float3 color, color2, glow; float scale, metal, rough, ior, glass, thin, coat, coat_rough, bump; uint pattern, image, w, h; };
 struct Instance { packed_float3 inv[3]; uint tri, mat; };
 struct Tri { packed_float3 p[3], n[3]; packed_float2 uv[3]; };
 struct Dot { packed_float3 c; float a; packed_float3 albedo, n, p; float m1, m2; };
@@ -86,7 +86,7 @@ static float lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 struct Surface {
     float3 f0, boost, diffuse, pick;
-    float a, coat, ca, under;
+    float a, coat, ca, under, thin;
     Surface(const device Material &m, const device packed_float2 *lut, float3 color, float3 o) {
         float r = (m.ior - 1) / (m.ior + 1);
         f0 = mix(float3(r * r), color, m.metal);
@@ -98,20 +98,21 @@ struct Surface {
         diffuse = color * (1 - m.metal) * max(1 - spec, 0.0f);
         pick = float3(shine, lum(spec) * under, lum(diffuse) * under);
         pick /= max(pick.x + pick.y + pick.z, 1e-9f);
-        a = alpha(m.rough); coat = m.coat; ca = alpha(m.coat_rough);
+        a = alpha(m.rough); coat = m.coat; ca = alpha(m.coat_rough); thin = m.thin;
     }
     /// Reflected share times cosine, and the density of `sample` in w.
     float4 eval(float3 o, float3 i) const {
+        if (o.z > 0 && i.z < 0 && thin > 0) { float c = -i.z * thin / M_PI_F; return float4(diffuse * under * c, pick.z * c); }
         if (i.z <= 0 || o.z <= 0) return 0;
         float3 h = normalize(o + i);
         float c = dot(o, h);
-        float4 v = float4(schlick(f0, c) * boost * lobe(o, i, h, a) * under + diffuse * under * i.z / M_PI_F, pick.y * ggx_pdf(o, h, a) + pick.z * i.z / M_PI_F);
+        float4 v = float4(schlick(f0, c) * boost * lobe(o, i, h, a) * under + diffuse * under * (1 - thin) * i.z / M_PI_F, pick.y * ggx_pdf(o, h, a) + pick.z * (1 - thin) * i.z / M_PI_F);
         if (coat > 0) v += float4(float3(coat * schlick(0.04, c).x * lobe(o, i, h, ca)), pick.x * ggx_pdf(o, h, ca));
         return v;
     }
     static float lobe(float3 o, float3 i, float3 h, float a) { return ggx_d(h, a) / (1 + lambda(o.z, a) + lambda(i.z, a)) / (4 * o.z); }
     float3 sample(float3 o, float part, float2 u) const {
-        if (part >= pick.x + pick.y) { float cs, sn = sincos(2 * M_PI_F * u.y, cs), r = sqrt(u.x); return float3(r * cs, r * sn, sqrt(max(1 - u.x, 0.0f))); }
+        if (part >= pick.x + pick.y) { float cs, sn = sincos(2 * M_PI_F * u.y, cs), r = sqrt(u.x), z = sqrt(max(1 - u.x, 0.0f)); return float3(r * cs, r * sn, part - pick.x - pick.y < thin * pick.z ? -z : z); }
         float3 h = ggx_sample(o, part < pick.x ? ca : a, u);
         return 2 * dot(o, h) * h - o;
     }
@@ -167,7 +168,7 @@ struct Scene {
     constant Params &s;
     instance_acceleration_structure early, late;
     const device Moment *moments; const device Light *lights; const device Material *mats; const device Instance *inst;
-    const device Tri *tris; const device packed_float2 *lut; const device float4 *images; const device float2 *fog;
+    const device Tri *tris; const device packed_float2 *lut; const device float4 *images; const device float2 *fog; const device float4 *dome;
 
     Hit cast(uint m, float3 o, float3 d, float far, bool any) const {
         intersector<triangle_data, instancing> i;
@@ -257,7 +258,16 @@ struct Scene {
         }
         return a;
     }
-    float3 sky(uint m, float3 d) const { return mix(float3(moments[m].sky), float3(moments[m].sky_top), sqrt(saturate(d.y))); }
+    float3 sky(uint m, float3 d) const {
+        if (s.dome_w) {
+            int w = s.dome_w, h = s.dome_h;
+            float x = fract(atan2(d.x, d.z) / (2 * M_PI_F) + 1) * w - 0.5, y = clamp(sqrt(asin(saturate(d.y)) / M_PI_2_F) * h - 0.5f, 0.0f, h - 1.0f);
+            int i = int(floor(x)), a = (i + w) % w, b = (i + 1) % w, j = int(y), k = min(j + 1, h - 1);
+            float2 f = float2(x - i, y - j);
+            return mix(mix(dome[j * w + a], dome[j * w + b], f.x), mix(dome[k * w + a], dome[k * w + b], f.x), f.y).rgb;
+        }
+        return mix(float3(moments[m].sky), float3(moments[m].sky_top), sqrt(saturate(d.y)));
+    }
     float3 fit(float3 v, uint depth) const {
         float top = max3(v.x, v.y, v.z);
         // Tested by its bits, so that fast math cannot remove the check.
@@ -373,25 +383,25 @@ struct Scene {
                 last = -1;
             } else {
                 Surface face(mat, lut, ink, wo);
-                float3 start = p + ng * eps;
                 bool all = depth == 0 && s.lights <= 4;
                 float share = all ? 1.0 : 1.0 / s.lights;
                 uint one = min(uint(dice.two().x * s.lights), max(s.lights, 1u) - 1);
                 for (uint i = all ? 0 : one; i < (all ? s.lights : min(one + 1, s.lights)); i++) {
                     float4 l = light_sample(ls[i], p, dice.two());
-                    if (l.w < 0 || dot(l.xyz, ng) <= 0) continue;
-                    float4 e = face.eval(wo, l.xyz * f);
+                    float3 i_ = l.xyz * f;
+                    if (l.w < 0 || dot(l.xyz, ng) * i_.z <= 0) continue;
+                    float4 e = face.eval(wo, i_);
                     if (all_zero(e.xyz)) continue;
                     float q = light_pdf(ls[i], p, l.xyz, l.w) * share, w = q / (q * q + e.w * e.w);
-                    sum += fit(k * e.xyz * float3(ls[i].e) * clear(m, start, l.xyz, l.w == MAXFLOAT ? MAXFLOAT : l.w * 0.9999 - eps, roll) * w, depth);
+                    sum += fit(k * e.xyz * float3(ls[i].e) * clear(m, p + ng * copysign(eps, dot(l.xyz, ng)), l.xyz, l.w == MAXFLOAT ? MAXFLOAT : l.w * 0.9999 - eps, roll) * w, depth);
                 }
                 lit = true; twice = false;
                 float3 wi = face.sample(wo, u0.x, u);
                 float4 e = face.eval(wo, wi);
                 d = normalize(f * wi);
-                if (e.w <= 0 || dot(d, ng) <= 0) break;
+                if (e.w <= 0 || dot(d, ng) * wi.z <= 0) break;
                 k *= e.xyz / e.w;
-                o = start;
+                o = p + ng * copysign(eps, dot(d, ng));
                 last = e.w; last_share = share;
             }
             if (depth > 1) {
@@ -410,8 +420,8 @@ static float tent(float u) { return u < 0.5 ? sqrt(2 * u) - 1 : 1 - sqrt(2 - 2 *
 kernel void trace(uint2 at [[thread_position_in_grid]], constant Params &s [[buffer(0)]], device Dot *out [[buffer(1)]],
     instance_acceleration_structure early [[buffer(2)]], instance_acceleration_structure late [[buffer(3)]],
     const device Moment *moments [[buffer(4)]], const device Light *lights [[buffer(5)]], const device Material *mats [[buffer(6)]],
-    const device Instance *inst [[buffer(7)]], const device Tri *tris [[buffer(8)]], const device packed_float2 *lut [[buffer(9)]], const device float4 *images [[buffer(10)]], const device float2 *fog [[buffer(11)]]) {
-    Scene scene { s, early, late, moments, lights, mats, inst, tris, lut, images, fog };
+    const device Instance *inst [[buffer(7)]], const device Tri *tris [[buffer(8)]], const device packed_float2 *lut [[buffer(9)]], const device float4 *images [[buffer(10)]], const device float2 *fog [[buffer(11)]], const device float4 *dome [[buffer(12)]]) {
+    Scene scene { s, early, late, moments, lights, mats, inst, tris, lut, images, fog, dome };
     uint2 px = uint2(at.x, at.y + s.row);
     uint seed = hash((hash(s.seed ^ px.x) + px.y) * 0x9e3779b1);
     device Dot &sum = out[px.y * s.w + px.x];

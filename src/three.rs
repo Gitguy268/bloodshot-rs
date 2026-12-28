@@ -7,9 +7,14 @@ use crate::trace::{Camera, Dot, Fog, Geo, Light, Material, Moment, Place, World,
 use serde_json::{Value, json};
 use crate::cloth::{self, Cloth};
 use crate::fluid::{Fluid, Kept};
+use crate::body::{Body, Now};
+use crate::nature::{self, Hair, Tree};
 use crate::sim::{self, Field, Group, Keys, Piece, Pose, Run, Sim};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// Things whose mesh is made again for every frame, with the space of their object.
+enum Life { Sea(Props), Tree(Tree, usize), Fur(usize, Hair), Body(Box<Body>) }
 
 struct Object { mesh: usize, mat: usize, p: Arc<Props>, scale: Track, name: String, /** Its place in the simulation. */ piece: Option<usize> }
 
@@ -49,7 +54,7 @@ impl Physics {
     }
 }
 
-pub struct Scene { camera: Props, lights: Vec<Props>, mats: Vec<Material>, objects: Vec<Object>, geos: Vec<Geo>, /** Objects whose mesh changes every frame. */ soft: Vec<Object>, physics: Option<Physics>, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: std::sync::OnceLock<Option<crate::gpu::Model>> }
+pub struct Scene { camera: Props, lights: Vec<Props>, mats: Vec<Material>, objects: Vec<Object>, geos: Vec<Geo>, /** Objects whose mesh changes every frame. */ soft: Vec<Object>, life: Vec<(Object, Life)>, sun: Option<Props>, fps: f64, physics: Option<Physics>, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: std::sync::OnceLock<Option<crate::gpu::Model>> }
 
 /// Trace on the CPU even where a GPU could do it. One switch for the whole program, set by `--cpu`.
 pub static CPU: AtomicBool = AtomicBool::new(false);
@@ -68,7 +73,7 @@ fn material(r: &mut Reader, path: &str, v: &Value) -> Material {
     if p.get("image").is_some() && p.s("pattern") != "image" { r.bad(&format!("{path}.pattern"), "set pattern to image to use a file") }
     Material {
         color: rgb(p.color("color")), color2: rgb(p.color("color2")), pattern: ["checker", "noise", "stripes", "image"].iter().position(|k| *k == p.s("pattern")).map_or(0, |i| i as u8 + 1),
-        scale: f("pattern_scale"), image, metal: f("metallic"), rough: f("roughness"), ior: f("ior"), glass: f("transmission"), coat: f("clearcoat"), coat_rough: f("coat_roughness"),
+        scale: f("pattern_scale"), image, metal: f("metallic"), rough: f("roughness"), ior: f("ior"), glass: f("transmission"), thin: f("translucency"), coat: f("clearcoat"), coat_rough: f("coat_roughness"),
         bump: f("bump"), glow: mul(rgb(p.color("emission")), f("emission_gain")),
     }
 }
@@ -84,9 +89,11 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
         mats.push(material(r, &format!("{path}.materials.{k}"), v));
         names.push(k.clone());
     }
-    if lights.is_empty() && p.color("sky").is_none() && mats.iter().all(|m| m.glow == [0.0; 3]) { r.bad(path, "the scene is dark; add lights, sky or a material with emission") }
+    let sun = p.any("sun").map(|v| r.props("sun", &format!("{path}.sun"), v));
+    if sun.is_some() && p.color("sky").is_some() { r.bad(&format!("{path}.sky"), "sun already brings a sky; use one of them") }
+    if lights.is_empty() && sun.is_none() && p.color("sky").is_none() && mats.iter().all(|m| m.glow == [0.0; 3]) { r.bad(path, "the scene is dark; add lights, sky, sun or a material with emission") }
     let grey = mats.len();
-    mats.push(material(r, "", &json!({})));
+    for m in [json!({}), json!({"color": "#120D0B", "roughness": 0.25, "clearcoat": 1}), json!({"color": "#3A0C0E", "roughness": 0.4}), json!({"color": "#4F7A2C", "roughness": 0.55, "translucency": 0.5})] { mats.push(material(r, "", &m)) }
     let pick = |r: &mut Reader, at: String, id: &str| names.iter().position(|n| n == id).unwrap_or_else(|| {
         r.bad(&at, format!("unknown material \"{id}\"{}", crate::film::nearest(id, names.iter().map(String::as_str))));
         grey
@@ -95,19 +102,59 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
     if raw.is_empty() && p.any("smoke").is_none() && p.any("liquid").is_none() || raw.len() > 10000 { r.bad(&format!("{path}.objects"), "expected 1..10000 objects") }
     let (mut geos, mut seen, mut objects) = (vec![], Vec::<(Value, usize)>::new(), vec![]);
     let (mut pieces, mut groups, mut anchored, mut keys) = (vec![], vec![], vec![], vec![]);
+    let windy = !p.is_still("wind");
+    let (mut life, mut living) = (Vec::<(Object, Life)>::new(), 0);
     let (mut soft, mut cloths, mut points) = (Vec::<Object>::new(), vec![], 0);
     for (i, v) in raw.iter().take(10000).enumerate() {
         let at = format!("{path}.objects[{i}]");
         let o = r.props("object", &at, v);
         let shape = o.any("mesh").cloned().unwrap_or_default();
+        let kind = shape["type"].as_str().unwrap_or("").to_string();
+        let mat = if o.get("material").is_none() { grey } else { pick(r, format!("{at}.material"), o.s("material")) };
+        let scale = r.scale(&format!("{at}.scale"), o.any("scale").unwrap_or(&json!(1)));
+        let rigged = kind == "file" && o.any("motion").is_some();
+        let own = matches!(kind.as_str(), "ocean" | "tree" | "figure") || rigged;
+        if (own || o.any("hair").is_some()) && (o.any("physics").is_some() || o.any("cloth").is_some()) { r.bad(&at, "physics and cloth can't be combined with hair, or with an ocean, tree, figure or motion"); continue }
+        if o.any("motion").is_some() && !rigged && kind != "figure" { r.bad(&format!("{at}.motion"), "only a figure or a rigged .glb can move like this"); continue }
+        if own {
+            let here = format!("{at}.mesh");
+            if o.any("hair").is_some() { r.bad(&format!("{at}.hair"), if kind == "figure" { "a figure has its hair inside mesh" } else { "grows only on plain meshes" }); continue }
+            let q = r.props(if rigged { "mesh" } else { &kind }, &here, &shape);
+            let mut push = |o: &Arc<Props>, scale: &Track, name: String, l| life.push((Object { mesh: 0, mat, p: o.clone(), scale: scale.clone(), name, piece: None }, l));
+            let o = Arc::new(o);
+            match kind.as_str() {
+                "ocean" => { living += 2 * (q.n("segments", 0.0) as usize).pow(2); push(&o, &scale, format!("ocean {i}"), Life::Sea(q)) }
+                "tree" => {
+                    let leaf = if q.get("leaf").is_none() { grey + 3 } else { pick(r, format!("{here}.leaf"), q.s("leaf")) };
+                    if windy {
+                        let t = Tree::new(&q);
+                        living += t.tris();
+                        push(&o, &scale, format!("tree {i}"), Life::Tree(t, leaf));
+                        continue;
+                    }
+                    let first = seen.iter().find(|s| s.0 == shape).map(|s| s.1).unwrap_or_else(|| {
+                        geos.extend(Tree::new(&q).parts([0.0; 3], 0.0, 0.0).into_iter().map(Geo::new));
+                        seen.push((shape.clone(), geos.len() - 2));
+                        geos.len() - 2
+                    });
+                    for (k, m, n) in [(0, mat, "bark"), (1, leaf, "leaves")] { objects.push(Object { mesh: first + k, mat: m, p: o.clone(), scale: scale.clone(), name: format!("{n} {i}"), piece: None }) }
+                }
+                _ => {
+                    let body = if rigged { Body::model(r, &format!("{here}.path"), q.s("path"), mat) } else { Some(Body::figure(r, &here, &q, mat, [grey + 1, grey + 2], &pick)) };
+                    let Some(mut b) = body else { continue };
+                    if let Some(v) = o.any("motion") { b.set_motion(r, &format!("{at}.motion"), v) }
+                    living += b.tris();
+                    push(&o, &scale, format!("figure {i}"), Life::Body(Box::new(b)));
+                }
+            }
+            continue;
+        }
         // Equal meshes are built once.
         let mesh = seen.iter().find(|s| s.0 == shape).map(|s| s.1).unwrap_or_else(|| {
-            geos.push(Geo::new(&mesh::build(r, &format!("{at}.mesh"), &shape)));
+            geos.push(Geo::new(mesh::build(r, &format!("{at}.mesh"), &shape)));
             seen.push((shape.clone(), geos.len() - 1));
             geos.len() - 1
         });
-        let mat = if o.get("material").is_none() { grey } else { pick(r, format!("{at}.material"), o.s("material")) };
-        let scale = r.scale(&format!("{at}.scale"), o.any("scale").unwrap_or(&json!(1)));
         let name = v["material"].as_str().map_or(format!("part {i}"), |m| format!("{m} {i}"));
         let o = Arc::new(o);
         if let Some(raw) = o.any("cloth") {
@@ -150,6 +197,16 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
             soft.push(Object { mesh: cloths.len(), mat, p: o, scale: Track::constant(vec![1.0]), name: format!("{name} cloth"), piece: None });
             cloths.push(made);
             continue;
+        }
+        if let Some(raw) = o.any("hair") {
+            let at = format!("{at}.hair");
+            let q = r.props("hair", &at, raw);
+            let mat = if q.get("material").is_none() { mat } else { pick(r, format!("{at}.material"), q.s("material")) };
+            if q.n("count", 0.0) * q.n("joints", 0.0) > 6e5 { r.bad(&at, "count * joints is more than 600000") } else {
+                let h = Hair::new(&q, geos[mesh].tris(), |_, _| 1.0);
+                living += h.tris();
+                life.push((Object { mesh: 0, mat, p: o.clone(), scale: scale.clone(), name: format!("{name} hair"), piece: None }, Life::Fur(mesh, h)));
+            }
         }
         let Some(raw) = o.any("physics") else { objects.push(Object { mesh, mat, p: o, scale, name, piece: None }); continue };
         let at = format!("{at}.physics");
@@ -207,13 +264,13 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
             anchored.push(match br.s("anchor") { "top" => near(1, true), "all" => true, "none" => false, "edges" => (0..3).filter(|k| hi[*k] - lo[*k] > len(sub(hi, lo)) * 0.2).any(|k| near(k, true) || near(k, false)), _ => near(1, false) });
             for (m, mat, tag) in [(skin, mat, "shard"), (cut, inner, "break")] {
                 if m.is_empty() { continue }
-                geos.push(Geo::new(&m));
+                geos.push(Geo::new(m));
                 objects.push(Object { mesh: geos.len() - 1, mat, p: o.clone(), scale: Track::constant(vec![1.0]), name: format!("{name} {tag} {}", pieces.len()), piece: Some(pieces.len()) });
             }
             pieces.push(p);
         }
     }
-    if geos.iter().map(|g| g.tris().len()).sum::<usize>() > mesh::MAX_TRIS { r.bad(path, "more than 5 million triangles") }
+    if living + geos.iter().map(|g| g.tris().len()).sum::<usize>() > mesh::MAX_TRIS { r.bad(path, "more than 5 million triangles") }
     let mut fluids = vec![];
     let mut smoke = None;
     for topic in ["smoke", "liquid"] {
@@ -243,7 +300,7 @@ pub fn parse(r: &mut Reader, path: &str, p: &Props) -> Scene {
         fluids.push(f);
     }
     let physics = (!pieces.is_empty() || !cloths.is_empty() || !fluids.is_empty()).then(|| Physics { smoke, sim: Sim::new(pieces, groups, anchored, p.v3("gravity", 0.0), cloths, p.f("gust", 0.0), fluids), keys, fps: r.fps, run: Mutex::default() });
-    Scene { camera, lights, mats, objects, geos, soft, physics, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: Default::default() }
+    Scene { camera, lights, mats, objects, geos, soft, life, sun, fps: r.fps, physics, #[cfg(all(target_os = "macos", target_arch = "aarch64"))] model: Default::default() }
 }
 
 fn camera(p: &Props, t: f64) -> Camera {
@@ -293,7 +350,7 @@ impl Scene {
         let say = |e: String| eprintln!("3D runs on the CPU: {e}");
         // Soft meshes change every frame, so their model can't be kept.
         let made;
-        let model = if self.soft.is_empty() { self.model.get_or_init(|| gpu.model(&w.geos, &self.mats).map_err(say).ok()).as_ref()? } else { made = gpu.model(&w.geos, &self.mats).map_err(say).ok()?; &made };
+        let model = if self.soft.is_empty() && self.life.is_empty() { self.model.get_or_init(|| gpu.model(&w.geos, &self.mats).map_err(say).ok()).as_ref()? } else { made = gpu.model(&w.geos, &self.mats).map_err(say).ok()?; &made };
         gpu.render(model, w, size, spp).map_err(say).ok()
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -302,10 +359,35 @@ impl Scene {
     fn poses(&self, p: &Props, t: f64) -> Vec<Pose> { self.physics.as_ref().map_or(vec![], |f| f.at(p, t)) }
 
     pub fn is_static(&self, p: &Props) -> bool {
-        self.physics.is_none() && p.is_static() && self.camera.is_static() && self.lights.iter().all(Props::is_static) && self.objects.iter().all(|o| o.p.is_static() && o.scale.is_static())
+        let alive = self.life.iter().any(|(_, l)| match l { Life::Sea(_) => true, Life::Body(b) => !b.is_static(), _ => !p.is_still("wind") });
+        let drifts = self.sun.as_ref().is_some_and(|s| !s.is_static() || !s.is_still("clouds"));
+        !alive && !drifts && self.life.iter().all(|(o, _)| o.p.is_static() && o.scale.is_static()) && self.physics.is_none() && p.is_static() && self.camera.is_static() && self.lights.iter().all(Props::is_static) && self.objects.iter().all(|o| o.p.is_static() && o.scale.is_static())
     }
     fn moves(&self, p: &Props, a: f64, b: f64) -> bool {
-        self.physics.is_some() || p.moves(a, b) || self.camera.moves(a, b) || self.lights.iter().any(|l| l.moves(a, b)) || self.objects.iter().any(|o| o.p.moves(a, b) || o.scale.moves(a, b))
+        self.physics.is_some() || p.moves(a, b) || self.camera.moves(a, b) || self.lights.iter().any(|l| l.moves(a, b)) || self.objects.iter().chain(self.life.iter().map(|l| &l.0)).any(|o| o.p.moves(a, b) || o.scale.moves(a, b))
+    }
+
+    /// The meshes of everything alive with their objects and materials, in the space of the object.
+    /// The last value tells that it stays put while the shutter is open: a body that walked turns where it is, not around its `pos`.
+    fn alive(&self, p: &Props, t: f64) -> Vec<(&Object, usize, mesh::Mesh, bool)> {
+        let (wind, gust, s) = (p.v3("wind", t), p.f("gust", t), t / self.fps);
+        let mut out = vec![];
+        for (o, l) in self.life.iter().filter(|l| l.0.p.b("visible")) {
+            let at = place(o, t, &[]);
+            let turned = |v: V3| mul(unit(rows(&at.inv, v)), len(v));
+            let down = turned([0.0, -1.0, 0.0]);
+            let blow = |q: V3| if wind == [0.0; 3] { wind } else {
+                let q = sub(add(rows(&at.m, q), at.at), mul(wind, s as f32));
+                turned(mul(wind, (1.0 + gust * 2.0 * crate::fx::fbm(mul(q, 0.8), 11, 3)).max(0.0)))
+            };
+            match l {
+                Life::Sea(q) => out.push((o, o.mat, nature::ocean(q, s), false)),
+                Life::Tree(tree, leaf) => { let [a, b] = tree.parts(turned(wind), gust, s); out.extend([(o, o.mat, a, false), (o, *leaf, b, false)]) }
+                Life::Fur(m, h) => out.push((o, o.mat, h.mesh(self.geos[*m].tris(), down, &blow, None), false)),
+                Life::Body(b) => out.extend(b.meshes(&Now { t, fps: self.fps, turn: &|t| mesh::rotation(o.p.v3("rot", t)), straight: o.p.track("rot").is_none_or(Track::is_static), inside: &|q| rows(&at.inv, sub(q, at.at)), down, blow: &blow }).into_iter().map(|(mat, m)| (o, mat, m, o.p.track("rot").is_some_and(|k| !k.is_static())))),
+            }
+        }
+        out
     }
 
     /// Every visible part in world space, for GLB export.
@@ -315,20 +397,36 @@ impl Scene {
             let c = &self.mats[o.mat];
             (o.name.clone(), m, [c.color[0], c.color[1], c.color[2], 1.0], c.metal, c.rough)
         });
-        self.objects.iter().filter(|o| o.p.b("visible")).map(|o| {
+        let show = |o: &Object, mat: usize, m: &[mesh::Tri]| {
             let p = place(o, t, &poses);
             let flip = dot(p.m[0], cross(p.m[1], p.m[2])) < 0.0;
-            let m = self.geos[o.mesh].tris().iter().map(|t| {
+            let m = m.iter().map(|t| {
                 let mut t = *t;
                 t.p = t.p.map(|q| add(rows(&p.m, q), p.at));
                 t.n = t.n.map(|n| unit(add(add(mul(p.inv[0], n[0]), mul(p.inv[1], n[1])), mul(p.inv[2], n[2]))));
                 if flip { t.p.swap(1, 2); t.n.swap(1, 2); t.uv.swap(1, 2) }
                 t
             }).collect();
-            let c = &self.mats[o.mat];
+            let c = &self.mats[mat];
             (o.name.clone(), m, [c.color[0], c.color[1], c.color[2], 1.0], c.metal, c.rough)
-        }).chain(soft).collect()
+        };
+        self.objects.iter().filter(|o| o.p.b("visible")).map(|o| show(o, o.mat, self.geos[o.mesh].tris())).chain(soft).chain(self.alive(p, t).iter().map(|(o, mat, m, _)| show(o, *mat, m))).collect()
     }
+}
+
+/// A place among the frames that may hold large meshes.
+struct Room;
+static TAKEN: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+impl Room {
+    fn enter() -> Room {
+        let mut n = TAKEN.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= 2 { n = TAKEN.1.wait(n).unwrap_or_else(|e| e.into_inner()) }
+        *n += 1;
+        Room
+    }
+}
+impl Drop for Room {
+    fn drop(&mut self) { *TAKEN.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1; TAKEN.1.notify_one() }
 }
 
 /// `open` is the shutter time in source frames, around `t`.
@@ -336,19 +434,32 @@ pub fn render(s: &Scene, p: &Props, t: f64, open: f64, size: [usize; 2], threads
     let n = if open > 0.0 && s.moves(p, t - open / 2.0, t + open / 2.0) { 16 } else { 1 };
     let shown: Vec<&Object> = s.objects.iter().filter(|o| o.p.b("visible")).collect();
     // shortcut: soft things stand still while the shutter is open, one mesh for each moment when that shows.
-    let made: Vec<Geo> = s.physics.as_ref().filter(|_| !s.soft.is_empty()).map_or(vec![], |f| f.soft(p, t)).iter().map(|m| Geo::new(m)).collect();
-    let geos: Vec<&Geo> = s.geos.iter().chain(&made).collect();
+    let made: Vec<Geo> = s.physics.as_ref().filter(|_| !s.soft.is_empty()).map_or(vec![], |f| f.soft(p, t)).into_iter().map(Geo::new).collect();
+    // Hair and leaves of one frame take hundreds of megabytes, so few frames hold them at the same time.
+    let _room = (!s.life.is_empty()).then(Room::enter);
+    let (alive, skins): (Vec<_>, Vec<Geo>) = s.alive(p, t).into_iter().map(|(o, mat, m, stays)| ((o, mat, stays), Geo::new(m))).unzip();
+    let geos: Vec<&Geo> = s.geos.iter().chain(&made).chain(&skins).collect();
     let still = Place { m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at: [0.0; 3], inv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     let soft: Vec<(usize, usize)> = s.soft.iter().filter(|o| o.p.b("visible")).map(|o| (s.geos.len() + o.mesh, o.mat)).collect();
+    let gain = p.f("sky_gain", t);
+    let outside = s.sun.as_ref().map(|q| {
+        let (mut dome, beam, shade) = nature::sky(q, t, t / s.fps, p.v3("wind", t));
+        for v in &mut dome.v { for c in &mut v[..3] { *c *= gain } }
+        let half = (q.f("angle", 0.0) / 2.0).max(0.01).to_radians();
+        (dome, (nature::sun_way(q, t), half.cos(), mul(beam, gain / (std::f32::consts::PI * half.sin().powi(2))), p.b("sky_visible") && shade < 0.4))
+    });
+    let now = t;
     let moments = (0..n).map(|i| {
         let t = t + open * ((i as f64 + 0.5) / n as f64 - 0.5);
         let gain = p.f("sky_gain", t);
         let poses = s.poses(p, t);
         let sky = mul(rgb(p.color("sky")), gain);
-        Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t, &poses)).chain(soft.iter().map(|_| still)).collect(), lights: s.lights.iter().map(|l| light(l, t)).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
+        Moment { camera: camera(&s.camera, t), places: shown.iter().map(|o| place(o, t, &poses)).chain(soft.iter().map(|_| still)).chain(alive.iter().map(|a| place(a.0, if a.2 { now } else { t }, &poses))).collect(), lights: s.lights.iter().map(|l| light(l, t)).chain(outside.iter().map(|s| (Light::Sun(s.1.0, s.1.1, s.1.2), s.1.3))).collect(), sky, sky_top: p.color("sky_top").map_or(sky, |c| mul(rgb(Some(c)), gain)) }
     }).collect();
     let int = |f: &str| p.n(f, 0.0) as usize;
-    let w = World::new(geos, s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).chain(soft.iter().copied()).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32, s.physics.as_ref().and_then(|f| f.fog(p, t)));
+    let first = s.geos.len() + made.len();
+    let mut w = World::new(geos, s.mats.clone(), shown.iter().map(|o| (o.mesh, o.mat)).chain(soft.iter().copied()).chain(alive.iter().enumerate().map(|(i, a)| (first + i, a.1))).collect(), moments, p.b("sky_visible"), int("bounces"), p.f("clamp", 0.0), int("seed") as u32, s.physics.as_ref().and_then(|f| f.fog(p, t)));
+    w.dome = outside.map(|s| s.0);
     let (mut spp, mut denoise, mut k) = (int("spp"), int("denoise"), 1.0);
     if draft { (spp, denoise, k) = (spp.min(8), denoise.max(4), (size[0].max(size[1]) as f64 / 480.0).max(1.0)) }
     let [x, y] = size.map(|v| (v as f64 / k).round().max(1.0) as usize);

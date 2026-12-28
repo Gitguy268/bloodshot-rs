@@ -19,6 +19,29 @@ fn decode(file: &Path, seconds: f64) -> Result<Vec<Frame>, String> {
     Ok(out.stdout.chunks_exact(8).map(|b| [num(b), num(&b[4..])]).collect())
 }
 
+/// How far a speaking mouth is open (0..1) and how wide it is (-1 round, 1 wide), 60 times a second.
+pub fn mouth(file: &Path) -> Result<Vec<[f32; 2]>, String> {
+    let sound = decode(file, 600.0)?;
+    let bands = [Biquad::pass(b'b', 500.0, 0.8), Biquad::pass(b'b', 1900.0, 0.9), Biquad::pass(b'h', 5000.0, 0.7)];
+    let mut power: Vec<[f64; 3]> = vec![[0.0; 3]; sound.len() / 800 + 1];
+    for (k, mut f) in bands.into_iter().enumerate() {
+        for (i, s) in sound.iter().enumerate() { power[i / 800][k] += f.run(f64::from(s[0] + s[1])).powi(2) }
+    }
+    let mut loud: Vec<f64> = power.iter().map(|p| p[0].sqrt()).collect();
+    loud.sort_by(f64::total_cmp);
+    // Almost the loudest moment, so one click does not close the mouth for the rest.
+    let top = loud[loud.len() * 97 / 100].max(1e-3);
+    let raw: Vec<[f32; 2]> = power.iter().map(|p| {
+        let hiss = p[2] / (p[0] + p[1] + p[2] + 1e-9);
+        let open = ((p[0].sqrt() / top - 0.06) * 1.25).clamp(0.0, 1.0).powf(0.7) * (1.0 - 0.8 * hiss);
+        // The second formant is high for "ee" and low for "oo".
+        let front = p[1] / (p[0] + p[1] + 1e-9);
+        [open as f32, ((front.sqrt() - 0.32) * 3.2).clamp(-1.0, 1.0) as f32 * (open * 4.0).min(1.0) as f32]
+    }).collect();
+    // Lips are a little slower than sound, and start a little before it.
+    Ok((0..raw.len()).map(|i| std::array::from_fn(|k| [1.0, 2.0, 2.0, 1.0].iter().enumerate().map(|(j, w)| raw[(i + j).min(raw.len() - 1)][k] * w / 6.0).sum())).collect())
+}
+
 /// Second-order filter (Audio EQ Cookbook forms).
 #[derive(Clone, Copy, Default)]
 struct Biquad { b: [f64; 3], a: [f64; 2], z: [f64; 2] }

@@ -108,6 +108,46 @@ fn the_gpu_draws_what_the_cpu_draws() {
     assert!(off < 0.05, "{off}");
 }
 
+/// Sky, waves, a tree, hair, light through leaves and a person: on both tracers, and the same in any order.
+#[test]
+fn living_things_are_the_same_everywhere() {
+    let d = Dir::new("living");
+    d.put("beep.json", film(json!({"n": {"type": "synth", "notes": [{"kind": "saw", "freq": 300, "at": 15, "dur": 15, "gain_db": -6}]}}), json!([{"id": "n", "src": "n", "duration": 60}])));
+    d.good(&["render", "beep.json", "-o", "beep.wav"]);
+    let scene = |spp: usize, denoise: usize| json!({
+        "type": "scene3d", "spp": spp, "denoise": denoise, "sky_visible": true, "camera": {"eye": [0.3, 1.5, 4], "target": [0, 1, 0]}, "wind": [4, 0, 1],
+        "sun": {"elevation": 35, "azimuth": 60, "clouds": 0.5, "angle": 3},
+        "materials": {"sea": {"color": "#0A3A46", "roughness": 0.16, "ior": 1.33}, "skin": {"color": "#D9A07A"}, "paper": {"color": "#E0D0A0", "translucency": 0.6}, "hair": {"color": "#604020", "roughness": 0.4}},
+        "objects": [
+            {"material": "sea", "pos": [0, -0.3, 0], "mesh": {"type": "ocean", "size": [40, 1, 40], "segments": 80, "height": 0.3}},
+            {"pos": [-1.6, 0, 0], "mesh": {"type": "tree", "height": 2.4}}, {"pos": [2.6, 0, -1], "mesh": {"type": "tree", "kind": "pine", "height": 3}},
+            {"material": "skin", "mesh": {"type": "figure", "top": "paper", "hair": {"material": "hair", "count": 3000, "width": 0.003}}, "motion": {"type": "walk", "in_place": true, "look": [2, 1, 3]}},
+            {"material": "paper", "pos": [1.2, 0.9, 0.4], "rot": [0, 80, 0], "mesh": {"type": "box", "size": [0.6, 0.8, 0.01]}},
+            {"material": "hair", "pos": [1.1, 0.2, 1], "mesh": {"type": "sphere", "radius": 0.2, "segments": 24}, "hair": {"count": 2000, "length": 0.08, "width": 0.004}}
+        ]});
+    let whole = |s: Value| json!({"version": 1, "rate": 30, "size": [240, 136], "media": {"s": s}, "clips": [{"id": "a", "src": "s", "duration": 12}]}).to_string();
+    d.put("fine.json", whole(scene(200, 0)));
+    let one = d.good(&["still", "fine.json", "--at", "5", "-o", "gpu.png"]);
+    d.good(&["still", "fine.json", "--at", "5", "--cpu", "-o", "cpu.png"]);
+    if std::env::var_os("NEED_GPU").is_some() { assert_eq!(one["3d"], "gpu") }
+    let off = difference(&pixels(d.read("gpu.png")), &pixels(d.read("cpu.png")));
+    println!("{} against cpu: mean difference {off:.4}", one["3d"]);
+    assert!(off < 0.05, "{off}");
+
+    d.put("f.json", whole(scene(2, 2)));
+    d.good(&["render", "f.json", "-o", "all/a.png"]);
+    d.good(&["still", "f.json", "--at", "9,3", "--threads", "3", "-o", "some/a.png"]);
+    for n in [3, 9] { assert_eq!(d.read(&format!("all/a-{n:05}.png")), d.read(&format!("some/a-f{n}.png")), "frame {n}") }
+    assert_ne!(d.read("all/a-00003.png"), d.read("all/a-00009.png"));
+
+    // The lips move while the sound is there, and only then.
+    let talk = json!({"type": "scene3d", "spp": 4, "sky": "#FFFFFF", "camera": {"eye": [0, 1.6, 1], "target": [0, 1.6, 0], "fov": 20}, "objects": [{"mesh": {"type": "figure"}, "motion": {"type": "still", "blink": false, "speech": "beep.wav"}}]});
+    d.put("talk.json", json!({"version": 1, "rate": 30, "size": [160, 160], "media": {"s": talk}, "clips": [{"id": "a", "src": "s", "duration": 60}]}).to_string());
+    d.good(&["still", "talk.json", "--at", "2,20,50", "-o", "talk/a.png"]);
+    let [before, during, after] = ["2", "20", "50"].map(|n| d.read(&format!("talk/a-f{n}.png")));
+    assert!(before == after && difference(&pixels(before), &pixels(during)) > 0.3);
+}
+
 #[test]
 fn bad_films_get_an_answer() {
     let d = Dir::new("bad");
@@ -127,6 +167,10 @@ fn bad_films_get_an_answer() {
         ("video", media(json!({"type": "video", "path": "-i.mp4"})), "-i.mp4"),
         ("junk", media(json!({"type": "image", "path": "junk.png"})), "junk.png"),
         ("glb", media(json!({"type": "scene3d", "sky": "#FFFFFF", "camera": {"eye": [0, 0, 3]}, "objects": [{"mesh": {"type": "file", "path": "junk.glb"}}]})), ".glb"),
+        ("walk", media(json!({"type": "scene3d", "sky": "#FFFFFF", "camera": {"eye": [0, 0, 3]}, "objects": [{"mesh": {"type": "box"}, "motion": {}}]})), "only a figure"),
+        ("sea", media(json!({"type": "scene3d", "sky": "#FFFFFF", "camera": {"eye": [0, 0, 3]}, "objects": [{"mesh": {"type": "ocean", "radius": 3}}]})), "schema ocean"),
+        ("bvh", media(json!({"type": "scene3d", "sky": "#FFFFFF", "camera": {"eye": [0, 0, 3]}, "objects": [{"mesh": {"type": "figure"}, "motion": {"bvh": "junk.ttf"}}]})), "not a usable .bvh"),
+        ("fur", media(json!({"type": "scene3d", "sky": "#FFFFFF", "camera": {"eye": [0, 0, 3]}, "objects": [{"mesh": {"type": "sphere"}, "hair": {"count": 400000, "joints": 16}}]})), "600000"),
         ("obj", media(json!({"type": "scene3d", "sky": "#FFFFFF", "camera": {"eye": [0, 0, 3]}, "objects": [{"mesh": {"type": "file", "path": "bad.obj"}}]})), "line 2"),
         ("font", media(json!({"type": "text", "text": "x", "font": "junk.ttf"})), "cannot read font"),
         ("lut", solid(json!({"effects": [{"type": "lut", "src": "big.cube", "space": "srgb"}]})), "LUT_3D_SIZE"),
@@ -287,7 +331,7 @@ fn footage_is_followed_steadied_and_cleaned() {
     let (clean, empty, full) = (still("a.png", video("clean.mp4", json!({})), "20"), still("b.png", video("empty.mp4", json!({})), "20"), still("c.png", video("shot.mp4", json!({})), "20"));
     // Only where the disc was: elsewhere the pictures differ by their compression, which depends on the ffmpeg build.
     let gap = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
-    let disc_at: Vec<usize> = (0..full.len() / 4).map(|i| i * 4).filter(|i| gap(&full[*i..i + 3], &empty[*i..i + 3]) > 30.0).collect();
+    let disc_at: Vec<usize> = (0..full.len() / 3).map(|i| i * 3).filter(|i| gap(&full[*i..i + 3], &empty[*i..i + 3]) > 30.0).collect();
     let there = |v: &[u8]| disc_at.iter().map(|i| gap(&v[*i..i + 3], &empty[*i..i + 3])).sum::<f64>() / disc_at.len() as f64;
     assert!(disc_at.len() > 1000 && there(&clean) < 0.2 * there(&full), "{} {} {}", disc_at.len(), there(&clean), there(&full));
 
