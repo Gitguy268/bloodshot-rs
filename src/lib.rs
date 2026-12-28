@@ -7,6 +7,8 @@ pub mod draw;
 pub mod film;
 pub mod fx;
 pub mod media;
+pub mod mesh;
 pub mod render;
 pub mod text;
 pub mod three;
+pub mod trace;

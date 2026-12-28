@@ -234,6 +234,9 @@ impl Reader {
             .ok_or_else(|| format!("cannot read time \"{s}\"; use 90, \"1.5s\", \"250ms\", \"@marker\" or \"b3\""))
     }
 
+    #[cfg(test)]
+    pub fn bare() -> Reader { Reader { issues: vec![], base: PathBuf::from("."), fps: 60.0, bpm: None, markers: vec![], origin: 0.0 } }
+
     /// For times on the command line.
     pub fn film_time(film: &Film, text: &str) -> Result<f64, String> {
         let r = Reader { issues: vec![], base: PathBuf::new(), fps: film.fps.0 / film.fps.1, bpm: film.bpm, markers: film.markers.clone(), origin: 0.0 };
@@ -339,6 +342,13 @@ impl Reader {
                 Some(Val::Str(s.into()))
             }
         }
+    }
+
+    /// A number or `[x,y,z]`, constant or keyed.
+    pub fn scale(&mut self, path: &str, v: &Value) -> Track {
+        let first = if v[0].is_object() { &v[0]["value"] } else { v };
+        let f = Field { name: "scale", kind: if first.is_array() { "vec3" } else { "num" }, arg: "-100000..100000", default: None, optional: false, keys: true };
+        self.keyed(path, v, &f).unwrap_or(Track::constant(vec![1.0]))
     }
 
     pub fn props(&mut self, topic: &str, path: &str, v: &Value) -> Props {

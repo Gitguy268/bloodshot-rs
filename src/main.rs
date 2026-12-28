@@ -1,4 +1,4 @@
-use bloodshot_rs::{check, film, render};
+use bloodshot_rs::{check, film, mesh, render};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,6 +9,7 @@ const HELP: &str = "bloodshot-rs: films from one JSON file, made for AI agents
   check  film.json          errors, then problems you would see or hear
   still  film.json --at 30,1.5s,@hit   PNG pictures; --sheet [count] puts them on one page
   render film.json -o out.mp4          also .mov .gif .wav, and .png for numbered files
+  model  film.json --at 0 -o out.glb   the film's scene3d objects as a 3D file
 
   --set path=value          change the film for one run: --set media.title.text=Hello
   --from t --to t           render a part
@@ -91,6 +92,18 @@ fn still(f: &film::Film, a: &Args, stem: &str, threads: usize) -> Result<Value, 
     Ok(json!({"ok": true, "pictures": files}))
 }
 
+fn model(f: &film::Film, a: &Args, stem: &str) -> Result<Value, String> {
+    let t = a.at.first().map_or(Ok(0.0), |t| film::Reader::film_time(f, t))?;
+    let mut parts = vec![];
+    for c in f.clips.iter().filter(|c| c.live(t)) { if let film::Body::Scene(s) = &f.media[c.src].body { parts.extend(s.parts(c.source(t))) } }
+    if parts.is_empty() { return Err("no scene3d clip is on screen at that time".into()) }
+    let out = a.out.clone().unwrap_or_else(|| PathBuf::from("out").join(format!("{stem}.glb")));
+    if out.extension().is_none_or(|e| e != "glb") { return Err("the output must end in .glb".into()) }
+    if let Some(d) = out.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())? }
+    std::fs::write(&out, mesh::write_glb(&parts)).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(json!({"ok": true, "file": out, "parts": parts.len(), "triangles": parts.iter().map(|p| p.1.len()).sum::<usize>()}))
+}
+
 fn run(cmd: &str, a: &Args) -> Result<Value, Value> {
     let say = |e: String| json!({"ok": false, "error": e});
     let file = a.file.as_ref().ok_or_else(|| say(format!("{cmd} needs a film file")))?;
@@ -100,6 +113,7 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Value> {
     match cmd {
         "check" => check::run(&f, threads),
         "still" => still(&f, a, stem, threads),
+        "model" => model(&f, a, stem),
         _ => (|| {
             let at = |t: &Option<String>, d: usize| t.as_ref().map_or(Ok(d), |t| film::Reader::film_time(&f, t).map(|n| n.round().clamp(0.0, f.frames as f64) as usize));
             let (from, to) = (at(&a.from, 0)?, at(&a.to, f.frames)?);
@@ -117,11 +131,11 @@ fn main() -> ExitCode {
         "help" | "-h" | "--help" => println!("{HELP}"),
         "version" | "-V" | "--version" => println!("bloodshot-rs {}", env!("CARGO_PKG_VERSION")),
         "schema" => if let Err(e) = schema(args.get(1).map(String::as_str)) { return fail(json!({"ok": false, "error": e})) },
-        "check" | "still" | "render" => match parse(&args[1..]).map_err(|e| json!({"ok": false, "error": e})).and_then(|a| run(cmd, &a)) {
+        "check" | "still" | "render" | "model" => match parse(&args[1..]).map_err(|e| json!({"ok": false, "error": e})).and_then(|a| run(cmd, &a)) {
             Ok(v) => println!("{v}"),
             Err(v) => return fail(v),
         },
-        _ => return fail(json!({"ok": false, "error": format!("unknown command \"{cmd}\"; use schema, check, still or render")})),
+        _ => return fail(json!({"ok": false, "error": format!("unknown command \"{cmd}\"; use schema, check, still, render or model")})),
     }
     ExitCode::SUCCESS
 }

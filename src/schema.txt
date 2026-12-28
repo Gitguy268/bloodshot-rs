@@ -462,9 +462,9 @@ scale any =1 ; number, [x,y,z] or keys
 visible bool =true
 
 ## mesh
-- box, sphere, cylinder, cone, torus, plane, lathe, sweep, extrude, text, file, sdf. All are centered on the origin except lathe, extrude and file.
+- All are centered on the origin except lathe, sweep, extrude and file. Files use the object's material, not their own.
 type box|sphere|cylinder|cone|torus|plane|lathe|sweep|extrude|text|file|sdf
-size vec3 0.00001..100000 =1,1,1 ; box: x,y,z; plane: x,z
+size vec3 0.00001..100000 =1,1,1 ; box: x,y,z; plane: x,z; text: y is the font size
 radius 0.00001..100000 =0.5
 radius2 0..100000 =0 ; cone top; torus tube; sweep end
 height 0.00001..100000 =1 ; cylinder, cone; extrude and text depth

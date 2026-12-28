@@ -1,0 +1,38 @@
+{
+  "version": 1, "rate": 24, "size": [1280, 720], "shutter_deg": 180, "shutter_samples": 1,
+  "markers": {"foot": 0, "rim": "0.95s", "interior": "1.7s"},
+  "media": {
+    "table": {
+      "type": "scene3d", "spp": 64, "bounces": 5, "denoise": 3, "exposure": 0.2,
+      "sky": "#DEF0FF", "sky_gain": 0.043,
+      "camera": {
+        "fov": 27.5, "aperture": 0.044,
+        "eye": [{"at": "0.22s", "value": [-1.67, 1.91, 5.58], "ease": "bezier", "bezier": [0.38,0,0.21,1]}, {"at": "1.7s", "value": [1.29, 3.07, 4.3]}],
+        "target": [{"at": "0.22s", "value": [0, 0.595, 0], "ease": "bezier", "bezier": [0.38,0,0.21,1]}, {"at": "1.7s", "value": [0, 0.679, 0]}],
+        "focus": [{"at": "0.22s", "value": 4.9, "ease": "bezier", "bezier": [0.38,0,0.21,1]}, {"at": "1.7s", "value": 4.2}]
+      },
+      "lights": [
+        {"type": "area", "color": "#FFF5DD", "power": 4.53, "pos": [-2.85, 4.12, 2.45], "target": [0, 0.78, 0], "size": [2.9, 3.85]},
+        {"type": "area", "color": "#DCE9FF", "power": 14.3, "pos": [2.89, 3.38, -1.09], "target": [0, 0.78, 0], "size": [0.83, 3.43]}
+      ],
+      "materials": {
+        "glaze": {"color": "#81ADA2", "roughness": 0.4, "ior": 1.46, "clearcoat": 0.36, "coat_roughness": 0.215},
+        "copper": {"color": "#E2A862", "metallic": 1, "roughness": 0.23},
+        "paper": {"color": "#2F3744", "roughness": 0.69}
+      },
+      "objects": [
+        {"material": "glaze", "mesh": {"type": "lathe", "segments": 144, "points": [[0, 0.064], [0.48, 0.064], [0.52, 0.048], [0.54, 0.003], [0.55, 0], [0.61, 0], [0.62, 0.008], [0.627, 0.077], [0.66, 0.114], [0.733, 0.16], [0.815, 0.26], [0.9, 0.4], [0.97, 0.59], [1.011, 0.82], [1.036, 1.06], [1.051, 1.275], [1.049, 1.287], [1.042, 1.297], [1.028, 1.304], [1.013, 1.302], [1.002, 1.294], [0.996, 1.28], [0.979, 1.061], [0.95, 0.83], [0.901, 0.61], [0.839, 0.45], [0.758, 0.33], [0.672, 0.255], [0.56, 0.204], [0.41, 0.179], [0.27, 0.172], [0, 0.172]]}},
+        {"material": "copper", "pos": [0, 0.055, 0], "mesh": {"type": "torus", "radius": 0.6275, "radius2": 0.0175, "segments": 144}},
+        {"material": "paper", "rot": [0, 90, 0], "mesh": {"type": "extrude", "height": 30, "commands": "M-10 0 L4.4 0 C6.39 0 8 -1.61 8 -3.6 L8 -12 L8.2 -12 L8.2 0.2 L-10 0.2 Z"}}
+      ]
+    },
+    "finish": {"type": "adjustment"}
+  },
+  "clips": [
+    {"id": "cup", "src": "table", "track": 0, "at": 0, "duration": "2s"},
+    {"id": "finish", "src": "finish", "track": 1, "at": 0, "duration": "2s", "effects": [
+      {"type": "glow", "threshold": 0.8, "radius": 18, "intensity": 0.12},
+      {"type": "film_grain", "amount": 0.5}
+    ]}
+  ]
+}
